@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "xla1080"
+version = "0.1.0"
+description = "High-performance Python bindings for XLA-for-1080 (Pascal sm_61 / Maxwell sm_52)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "numpy>=1.24"]
+
+[tool.maturin]
+module-name = "xla1080._core"
+python-source = "python"
+features = []

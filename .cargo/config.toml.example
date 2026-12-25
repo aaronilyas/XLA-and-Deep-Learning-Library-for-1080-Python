@@ -1,0 +1,9 @@
+# Copy to .cargo/config.toml for local development against a sibling checkout of
+# XLA-and-Deep-Learning-Library-for-1080 without modifying Cargo.toml.
+# (.cargo/config.toml is gitignored so published/CI builds always pull from GitHub.)
+
+[patch."https://github.com/aaronilyas/XLA-and-Deep-Learning-Library-for-1080"]
+xla-runtime = { path = "../XLA-and-Deep-Learning-Library-for-1080/crates/xla-runtime" }
+xla-ir = { path = "../XLA-and-Deep-Learning-Library-for-1080/crates/xla-ir" }
+xla-cpu-ref = { path = "../XLA-and-Deep-Learning-Library-for-1080/crates/xla-cpu-ref" }
+xla-codegen = { path = "../XLA-and-Deep-Learning-Library-for-1080/crates/xla-codegen" }
