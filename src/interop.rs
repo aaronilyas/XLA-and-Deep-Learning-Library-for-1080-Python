@@ -19,7 +19,7 @@ use xla_codegen::{
 use crate::buffers::{alloc_numpy_array, BorrowedBytes, BorrowedMutBytes, BorrowedSlice};
 use crate::error::map_codegen_err;
 use crate::ir::PyDType;
-use crate::kernels::PyAdamWParams;
+use crate::kernels::{PyAdamWParams, PyOptimizerKind};
 
 pub fn extract_pathbuf(obj: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
     if let Ok(s) = obj.extract::<String>() {
@@ -58,6 +58,13 @@ pub enum PyTransformerTensorRole {
     Grad = 1,
     AdamM = 2,
     AdamV = 3,
+    Quant8M = 4,
+    Quant8V = 5,
+    Quant4M = 6,
+    Quant4V = 7,
+    AdafactorVr = 8,
+    AdafactorVc = 9,
+    AdafactorV = 10,
 }
 
 impl From<TransformerTensorRole> for PyTransformerTensorRole {
@@ -67,6 +74,13 @@ impl From<TransformerTensorRole> for PyTransformerTensorRole {
             TransformerTensorRole::Grad => PyTransformerTensorRole::Grad,
             TransformerTensorRole::AdamM => PyTransformerTensorRole::AdamM,
             TransformerTensorRole::AdamV => PyTransformerTensorRole::AdamV,
+            TransformerTensorRole::Quant8M => PyTransformerTensorRole::Quant8M,
+            TransformerTensorRole::Quant8V => PyTransformerTensorRole::Quant8V,
+            TransformerTensorRole::Quant4M => PyTransformerTensorRole::Quant4M,
+            TransformerTensorRole::Quant4V => PyTransformerTensorRole::Quant4V,
+            TransformerTensorRole::AdafactorVr => PyTransformerTensorRole::AdafactorVr,
+            TransformerTensorRole::AdafactorVc => PyTransformerTensorRole::AdafactorVc,
+            TransformerTensorRole::AdafactorV => PyTransformerTensorRole::AdafactorV,
         }
     }
 }
@@ -80,6 +94,13 @@ impl PyTransformerTensorRole {
             PyTransformerTensorRole::Grad => "Grad",
             PyTransformerTensorRole::AdamM => "AdamM",
             PyTransformerTensorRole::AdamV => "AdamV",
+            PyTransformerTensorRole::Quant8M => "Quant8M",
+            PyTransformerTensorRole::Quant8V => "Quant8V",
+            PyTransformerTensorRole::Quant4M => "Quant4M",
+            PyTransformerTensorRole::Quant4V => "Quant4V",
+            PyTransformerTensorRole::AdafactorVr => "AdafactorVr",
+            PyTransformerTensorRole::AdafactorVc => "AdafactorVc",
+            PyTransformerTensorRole::AdafactorV => "AdafactorV",
         }
     }
 }
@@ -171,6 +192,12 @@ pub struct PyCheckpointArchConfig {
     pub rope_theta: f32,
     #[pyo3(get)]
     pub rms_eps: f32,
+    #[pyo3(get)]
+    pub q4_embeddings: bool,
+    #[pyo3(get)]
+    pub tie_embeddings: bool,
+    #[pyo3(get)]
+    pub optimizer_kind: PyOptimizerKind,
 }
 
 impl From<&CheckpointArchConfig> for PyCheckpointArchConfig {
@@ -186,6 +213,9 @@ impl From<&CheckpointArchConfig> for PyCheckpointArchConfig {
             q4_group_size: a.q4_group_size,
             rope_theta: a.rope_theta,
             rms_eps: a.rms_eps,
+            q4_embeddings: a.q4_embeddings,
+            tie_embeddings: a.tie_embeddings,
+            optimizer_kind: PyOptimizerKind::from_rust(a.optimizer_kind),
         }
     }
 }
@@ -968,5 +998,10 @@ pub fn register_interop(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_read_safetensors_header, m)?)?;
     m.add_function(wrap_pyfunction!(py_permute_rope_interleaved_to_hf, m)?)?;
     m.add_function(wrap_pyfunction!(py_permute_rope_hf_to_interleaved, m)?)?;
+    m.add("CHECKPOINT_VERSION", xla_codegen::CHECKPOINT_VERSION)?;
+    m.add(
+        "CHECKPOINT_VERSION_V1",
+        xla_codegen::checkpoint::CHECKPOINT_VERSION_V1,
+    )?;
     Ok(())
 }

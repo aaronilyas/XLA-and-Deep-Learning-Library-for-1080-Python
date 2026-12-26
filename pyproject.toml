@@ -18,3 +18,8 @@ dev = ["pytest>=8.0", "numpy>=1.24"]
 module-name = "xla1080._core"
 python-source = "python"
 features = []
+
+[tool.pytest.ini_options]
+markers = [
+    "gpu: tests that require an NVIDIA CUDA GPU",
+]

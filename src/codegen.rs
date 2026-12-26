@@ -212,6 +212,18 @@ impl PyEpilogueKind {
     pub fn BiasCastI8() -> Self {
         Self::BIAS_CAST_I8()
     }
+    #[classattr]
+    #[allow(non_snake_case)]
+    pub fn ACCUMULATE() -> Self {
+        Self {
+            inner: EpilogueKind::Accumulate,
+        }
+    }
+    #[classattr]
+    #[allow(non_snake_case)]
+    pub fn Accumulate() -> Self {
+        Self::ACCUMULATE()
+    }
 
     #[getter]
     pub fn has_bias(&self) -> bool {

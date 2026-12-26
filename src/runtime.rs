@@ -8,9 +8,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
 
 use xla_runtime::{
-    sys, DeviceContext, DeviceProps, GpuEvent, GpuStream, JitStats, PinnedBuffer,
-    PinnedBufferPool, PinnedPoolStats, PtxKernel, PtxModule, RegionKind, StreamKind,
-    ThreeRegionArena, ThreeRegionSpec, TimingEvent, VramArena, DEFAULT_ALIGN,
+    host_mem_available_bytes, process_vm_hwm_bytes, sys, DeviceContext, DeviceProps, GpuEvent,
+    GpuStream, JitStats, PinnedBuffer, PinnedBufferPool, PinnedPoolStats, PtxKernel, PtxModule,
+    RegionKind, StreamKind, ThreeRegionArena, ThreeRegionSpec, TimingEvent, VramArena,
+    DEFAULT_ALIGN,
 };
 
 use crate::buffers::{
@@ -355,6 +356,12 @@ impl PyDeviceContext {
 
     pub fn create_timing_event(&self) -> PyResult<PyTimingEvent> {
         PyTimingEvent::new(self)
+    }
+
+    /// Query live `(free_bytes, total_bytes)` of CUDA-visible VRAM via `cuMemGetInfo_v2`.
+    pub fn mem_info(&self, py: Python<'_>) -> PyResult<(usize, usize)> {
+        let ctx = Arc::clone(&self.inner);
+        py.detach(move || ctx.mem_info().map_err(map_runtime_err))
     }
 
     /// Return the default architecture string (`"sm_61"` or `"sm_52"`).
@@ -761,6 +768,9 @@ unsafe fn fill_pinned_buffer_view(
     let pb = guard.as_pinned()?;
     let ptr = pb.as_ptr() as *mut c_void;
     let len = pb.len() as ffi::Py_ssize_t;
+    // Increment export_count while holding `storage` lock so concurrent `set_len`/`release`
+    // under free-threaded Python cannot race past this view export.
+    export_count.fetch_add(1, Ordering::AcqRel);
     drop(guard);
 
     let want_format = (flags & ffi::PyBUF_FORMAT) != 0;
@@ -799,7 +809,6 @@ unsafe fn fill_pinned_buffer_view(
         (*view).suboffsets = std::ptr::null_mut();
         (*view).internal = Box::into_raw(meta) as *mut c_void;
     }
-    export_count.fetch_add(1, Ordering::AcqRel);
     Ok(())
 }
 
@@ -898,12 +907,12 @@ impl PyPinnedBuffer {
     }
 
     pub fn set_len(&self, new_len: usize) -> PyResult<()> {
+        let mut g = self.storage.lock().map_err(map_lock_err)?;
         if self.export_count.load(Ordering::Acquire) > 0 {
             return Err(PyBufferError::new_err(
                 "cannot resize PinnedBuffer while exported buffer views exist",
             ));
         }
-        let mut g = self.storage.lock().map_err(map_lock_err)?;
         g.sync_in_flight()?;
         g.as_pinned_mut()?.set_len(new_len).map_err(map_runtime_err)
     }
@@ -1023,12 +1032,12 @@ impl PyPooledPinnedBuffer {
     }
 
     pub fn set_len(&self, new_len: usize) -> PyResult<()> {
+        let mut g = self.storage.lock().map_err(map_lock_err)?;
         if self.export_count.load(Ordering::Acquire) > 0 {
             return Err(PyBufferError::new_err(
                 "cannot resize PooledPinnedBuffer while exported buffer views exist",
             ));
         }
-        let mut g = self.storage.lock().map_err(map_lock_err)?;
         g.sync_in_flight()?;
         g.as_pinned_mut()?.set_len(new_len).map_err(map_runtime_err)
     }
@@ -1064,16 +1073,24 @@ impl PyPooledPinnedBuffer {
 
     /// Return the buffer back to its owning `PinnedBufferPool`. Fails if NumPy views are alive.
     pub fn release(&self, py: Python<'_>) -> PyResult<()> {
-        if self.export_count.load(Ordering::Acquire) > 0 {
+        let storage = Arc::clone(&self.storage);
+        let export_count = &self.export_count;
+        let mut g = storage.lock().map_err(map_lock_err)?;
+        if export_count.load(Ordering::Acquire) > 0 {
             return Err(PyBufferError::new_err(
                 "cannot release PooledPinnedBuffer while exported buffer views exist",
             ));
         }
-        let storage = Arc::clone(&self.storage);
+        let pooled = g.pooled.take();
+        let in_flight = std::mem::take(&mut g.in_flight);
+        drop(g);
         py.detach(move || {
-            let mut g = storage.lock().map_err(map_lock_err)?;
-            g.sync_in_flight()?;
-            g.pooled.take();
+            for ev in in_flight {
+                if let Ok(false) = ev.is_complete() {
+                    ev.synchronize().map_err(map_runtime_err)?;
+                }
+            }
+            drop(pooled);
             Ok(())
         })
     }
@@ -1384,6 +1401,16 @@ impl PyPtxKernel {
     }
 }
 
+#[pyfunction(name = "host_mem_available_bytes")]
+pub fn py_host_mem_available_bytes() -> Option<usize> {
+    host_mem_available_bytes()
+}
+
+#[pyfunction(name = "process_vm_hwm_bytes")]
+pub fn py_process_vm_hwm_bytes() -> Option<usize> {
+    process_vm_hwm_bytes()
+}
+
 pub fn register_runtime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStreamKind>()?;
     m.add_class::<PyDeviceProps>()?;
@@ -1404,6 +1431,8 @@ pub fn register_runtime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPtxKernel>()?;
     m.add_class::<crate::buffers::PyDeviceBuffer>()?;
     m.add_class::<crate::buffers::PyAsyncTransfer>()?;
+    m.add_function(wrap_pyfunction!(py_host_mem_available_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(py_process_vm_hwm_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(crate::buffers::_inspect_dlpack_capsule, m)?)?;
     m.add("DEFAULT_ALIGN", DEFAULT_ALIGN)?;
     m.add("MIN_BUCKET_BYTES", xla_runtime::MIN_BUCKET_BYTES)?;

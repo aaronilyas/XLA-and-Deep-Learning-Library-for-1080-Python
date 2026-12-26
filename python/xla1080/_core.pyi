@@ -13,6 +13,11 @@ TargetArchLike = Union[TargetArch, str]
 
 DEFAULT_ALIGN: int
 MIN_BUCKET_BYTES: int
+CHECKPOINT_VERSION: int
+CHECKPOINT_VERSION_V1: int
+
+def host_mem_available_bytes() -> Optional[int]: ...
+def process_vm_hwm_bytes() -> Optional[int]: ...
 
 class XlaError(Exception): ...
 class XlaRuntimeError(XlaError): ...
@@ -78,6 +83,7 @@ class DeviceContext:
     def sync_all(self) -> None: ...
     def create_event(self) -> GpuEvent: ...
     def create_timing_event(self) -> TimingEvent: ...
+    def mem_info(self) -> Tuple[int, int]: ...
     def default_arch(self) -> str: ...
 
 class AsyncTransfer:
@@ -620,6 +626,8 @@ class EpilogueKind:
     BiasCastF16: EpilogueKind
     BIAS_CAST_I8: EpilogueKind
     BiasCastI8: EpilogueKind
+    ACCUMULATE: EpilogueKind
+    Accumulate: EpilogueKind
     has_bias: bool
     has_silu: bool
     output_dtype: DType
@@ -1113,11 +1121,345 @@ def adamw_q4_expected_fp32_cpu_ref(
     np.ndarray[Any, np.dtype[np.float32]],
 ]: ...
 
+class OptimizerKind:
+    AdamWFp32: OptimizerKind
+    AdamW8Bit: OptimizerKind
+    AdamW4Bit: OptimizerKind
+    Adafactor: OptimizerKind
+    AdamW8BitCpuOffload: OptimizerKind
+    AdamW4BitCpuOffload: OptimizerKind
+    @property
+    def is_cpu_offloaded(self) -> bool: ...
+    @property
+    def is_8bit(self) -> bool: ...
+    @property
+    def is_4bit(self) -> bool: ...
+    @property
+    def is_adafactor(self) -> bool: ...
+    @property
+    def label(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+
+class QuantStateLayout:
+    numel: int
+    block_size: int
+    data_bytes: int
+    scales_offset: int
+    num_blocks: int
+    total_bytes: int
+
+def quant8_layout(numel: int) -> QuantStateLayout: ...
+def quant4_layout(numel: int) -> QuantStateLayout: ...
+
+class AdamW8BitF32Kernel:
+    target: TargetArch
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(
+        ctx: DeviceContext, target: Optional[TargetArchLike] = None
+    ) -> AdamW8BitF32Kernel: ...
+    def launch(
+        self,
+        w: DeviceBuffer,
+        grad: DeviceBuffer,
+        m_q: DeviceBuffer,
+        v_q: DeviceBuffer,
+        numel: int,
+        params: AdamWParams,
+        elem_offset: int = 0,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class AdamW8BitQ4Kernel:
+    config: AdamWQ4Config
+    group_size: int
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(ctx: DeviceContext, config: AdamWQ4Config) -> AdamW8BitQ4Kernel: ...
+    def launch(
+        self,
+        w_q4: DeviceBuffer,
+        grad: DeviceBuffer,
+        m_q: DeviceBuffer,
+        v_q: DeviceBuffer,
+        numel: int,
+        params: AdamWParams,
+        elem_offset: int = 0,
+        w_total_numel: Optional[int] = None,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class AdamW4BitF32Kernel:
+    target: TargetArch
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(
+        ctx: DeviceContext, target: Optional[TargetArchLike] = None
+    ) -> AdamW4BitF32Kernel: ...
+    def launch(
+        self,
+        w: DeviceBuffer,
+        grad: DeviceBuffer,
+        m_q: DeviceBuffer,
+        v_q: DeviceBuffer,
+        numel: int,
+        params: AdamWParams,
+        elem_offset: int = 0,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class AdamW4BitQ4Kernel:
+    config: AdamWQ4Config
+    group_size: int
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(ctx: DeviceContext, config: AdamWQ4Config) -> AdamW4BitQ4Kernel: ...
+    def launch(
+        self,
+        w_q4: DeviceBuffer,
+        grad: DeviceBuffer,
+        m_q: DeviceBuffer,
+        v_q: DeviceBuffer,
+        numel: int,
+        params: AdamWParams,
+        elem_offset: int = 0,
+        w_total_numel: Optional[int] = None,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class Adafactor2DLayout:
+    rows: int
+    cols: int
+    vr_bytes: int
+    vc_bytes: int
+    total_state_bytes: int
+
+def adafactor_2d_layout(rows: int, cols: int) -> Adafactor2DLayout: ...
+def adafactor_1d_state_bytes(numel: int) -> int: ...
+def adafactor_scratch_bytes(rows: int, cols: int) -> int: ...
+
+class AdafactorF32VectorKernel:
+    target: TargetArch
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(
+        ctx: DeviceContext, target: Optional[TargetArchLike] = None
+    ) -> AdafactorF32VectorKernel: ...
+    def launch(
+        self,
+        w: DeviceBuffer,
+        grad: DeviceBuffer,
+        v: DeviceBuffer,
+        numel: int,
+        params: AdamWParams,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class AdafactorFactors2DKernel:
+    target: TargetArch
+    reduce_jit_stats: JitStats
+    finalize_jit_stats: JitStats
+    reduce_occupancy: Optional[OccupancyInfo]
+    finalize_occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(
+        ctx: DeviceContext, target: Optional[TargetArchLike] = None
+    ) -> AdafactorFactors2DKernel: ...
+    @staticmethod
+    def mean_vr_slice(scratch: DeviceBuffer, rows: int, cols: int) -> DeviceBuffer: ...
+    def launch(
+        self,
+        grad: DeviceBuffer,
+        v_r: DeviceBuffer,
+        v_c: DeviceBuffer,
+        scratch: DeviceBuffer,
+        rows: int,
+        cols: int,
+        params: AdamWParams,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class AdafactorF32MatrixKernel:
+    target: TargetArch
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(
+        ctx: DeviceContext, target: Optional[TargetArchLike] = None
+    ) -> AdafactorF32MatrixKernel: ...
+    def launch(
+        self,
+        w: DeviceBuffer,
+        grad: DeviceBuffer,
+        v_r: DeviceBuffer,
+        v_c: DeviceBuffer,
+        mean_vr: DeviceBuffer,
+        rows: int,
+        cols: int,
+        params: AdamWParams,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class AdafactorQ4Kernel:
+    config: AdamWQ4Config
+    group_size: int
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(ctx: DeviceContext, config: AdamWQ4Config) -> AdafactorQ4Kernel: ...
+    def launch(
+        self,
+        w_q4: DeviceBuffer,
+        grad: DeviceBuffer,
+        v_r: DeviceBuffer,
+        v_c: DeviceBuffer,
+        mean_vr: DeviceBuffer,
+        rows: int,
+        cols: int,
+        params: AdamWParams,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class EmbeddingFwdQ4Kernel:
+    group_size: int
+    target: TargetArch
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(
+        ctx: DeviceContext, group_size: int = 32, target: Optional[TargetArchLike] = None
+    ) -> EmbeddingFwdQ4Kernel: ...
+    def launch(
+        self,
+        w_q4: DeviceBuffer,
+        tokens: DeviceBuffer,
+        out_f32: DeviceBuffer,
+        num_tokens: int,
+        vocab_size: int,
+        d_model: int,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+class EmbeddingFwdQ4F16Kernel:
+    group_size: int
+    target: TargetArch
+    jit_stats: JitStats
+    occupancy: Optional[OccupancyInfo]
+    @staticmethod
+    def compile(
+        ctx: DeviceContext, group_size: int = 32, target: Optional[TargetArchLike] = None
+    ) -> EmbeddingFwdQ4F16Kernel: ...
+    def launch(
+        self,
+        w_q4: DeviceBuffer,
+        tokens: DeviceBuffer,
+        out_f16: DeviceBuffer,
+        num_tokens: int,
+        vocab_size: int,
+        d_model: int,
+        stream: Optional[GpuStream] = None,
+    ) -> None: ...
+
+def embedding_fwd_q4_cpu_ref(
+    w_q4_bytes: Any, tokens: Any, vocab_size: int, d_model: int, group_size: int
+) -> np.ndarray[Any, np.dtype[np.float32]]: ...
+
+def adamw_8bit_f32_cpu_ref(
+    w: Any, grad: Any, m_q8: Any, v_q8: Any, params: AdamWParams
+) -> Tuple[np.ndarray[Any, np.dtype[np.float32]], bytes, bytes]: ...
+
+def adamw_8bit_q4_expected_fp32_cpu_ref(
+    w_q4_bytes: Any,
+    grad: Any,
+    m_q8: Any,
+    v_q8: Any,
+    numel: int,
+    group_size: int,
+    params: AdamWParams,
+) -> Tuple[
+    np.ndarray[Any, np.dtype[np.float32]],
+    np.ndarray[Any, np.dtype[np.float32]],
+    bytes,
+    bytes,
+]: ...
+
+def adamw_4bit_f32_cpu_ref(
+    w: Any, grad: Any, m_q4: Any, v_q4: Any, params: AdamWParams
+) -> Tuple[np.ndarray[Any, np.dtype[np.float32]], bytes, bytes]: ...
+
+def adamw_4bit_q4_expected_fp32_cpu_ref(
+    w_q4_bytes: Any,
+    grad: Any,
+    m_q4: Any,
+    v_q4: Any,
+    numel: int,
+    group_size: int,
+    params: AdamWParams,
+) -> Tuple[
+    np.ndarray[Any, np.dtype[np.float32]],
+    np.ndarray[Any, np.dtype[np.float32]],
+    bytes,
+    bytes,
+]: ...
+
+def adafactor_1d_f32_cpu_ref(
+    w: Any, grad: Any, v: Any, params: AdamWParams
+) -> Tuple[
+    np.ndarray[Any, np.dtype[np.float32]],
+    np.ndarray[Any, np.dtype[np.float32]],
+]: ...
+
+def adafactor_2d_f32_cpu_ref(
+    w: Any, grad: Any, v_r: Any, v_c: Any, rows: int, cols: int, params: AdamWParams
+) -> Tuple[
+    np.ndarray[Any, np.dtype[np.float32]],
+    np.ndarray[Any, np.dtype[np.float32]],
+    np.ndarray[Any, np.dtype[np.float32]],
+]: ...
+
+def adafactor_2d_q4_expected_fp32_cpu_ref(
+    w_q4_bytes: Any,
+    grad: Any,
+    v_r: Any,
+    v_c: Any,
+    rows: int,
+    cols: int,
+    group_size: int,
+    params: AdamWParams,
+) -> Tuple[
+    np.ndarray[Any, np.dtype[np.float32]],
+    np.ndarray[Any, np.dtype[np.float32]],
+    np.ndarray[Any, np.dtype[np.float32]],
+    np.ndarray[Any, np.dtype[np.float32]],
+]: ...
+
+def encode_q8_signed_host(vals: Any) -> bytes: ...
+def encode_q8_unsigned_sqrt_host(vals: Any) -> bytes: ...
+def encode_q4_signed_host(vals: Any) -> bytes: ...
+def encode_q4_unsigned_sqrt_host(vals: Any) -> bytes: ...
+def decode_q8_signed_host(buf: Any, numel: int) -> np.ndarray[Any, np.dtype[np.float32]]: ...
+def decode_q8_unsigned_sqrt_host(buf: Any, numel: int) -> np.ndarray[Any, np.dtype[np.float32]]: ...
+def decode_q4_signed_host(buf: Any, numel: int) -> np.ndarray[Any, np.dtype[np.float32]]: ...
+def decode_q4_unsigned_sqrt_host(buf: Any, numel: int) -> np.ndarray[Any, np.dtype[np.float32]]: ...
+
 class TransformerTensorRole:
     Weight: TransformerTensorRole
     Grad: TransformerTensorRole
     AdamM: TransformerTensorRole
     AdamV: TransformerTensorRole
+    Quant8M: TransformerTensorRole
+    Quant8V: TransformerTensorRole
+    Quant4M: TransformerTensorRole
+    Quant4V: TransformerTensorRole
+    AdafactorVr: TransformerTensorRole
+    AdafactorVc: TransformerTensorRole
+    AdafactorV: TransformerTensorRole
     @property
     def name(self) -> str: ...
 
@@ -1146,6 +1488,9 @@ class CheckpointArchConfig:
     q4_group_size: int
     rope_theta: float
     rms_eps: float
+    q4_embeddings: bool
+    tie_embeddings: bool
+    optimizer_kind: OptimizerKind
 
 class TrainingCheckpointMeta:
     step: int
@@ -1344,6 +1689,10 @@ class Transformer4BitConfig:
     f16_gate_up: bool
     f16_residual: bool
     arch: TargetArch
+    optimizer_kind: OptimizerKind
+    q4_embeddings: bool
+    tie_embeddings: bool
+    max_host_ram_bytes: Optional[int]
     def __init__(
         self,
         vocab_size: int,
@@ -1366,6 +1715,10 @@ class Transformer4BitConfig:
         lm_head_chunk_tokens: int = 2048,
         num_slots: int = 1,
         arch: TargetArch = ...,
+        optimizer_kind: OptimizerKind = ...,
+        q4_embeddings: bool = False,
+        tie_embeddings: bool = False,
+        max_host_ram_bytes: Optional[int] = None,
     ) -> None: ...
     @staticmethod
     def preset_100m(
@@ -1387,6 +1740,10 @@ class Transformer4BitConfig:
     def with_remat_policy(self, policy: RematPolicy) -> Transformer4BitConfig: ...
     def with_lm_head_chunk_tokens(self, chunk_tokens: int) -> Transformer4BitConfig: ...
     def with_arch(self, arch: TargetArch) -> Transformer4BitConfig: ...
+    def with_optimizer_kind(self, kind: OptimizerKind) -> Transformer4BitConfig: ...
+    def with_q4_embeddings(self, enabled: bool) -> Transformer4BitConfig: ...
+    def with_tie_embeddings(self, enabled: bool) -> Transformer4BitConfig: ...
+    def with_max_host_ram_bytes(self, max_bytes: Optional[int]) -> Transformer4BitConfig: ...
     def validate(self) -> None: ...
     def d_kv(self) -> int: ...
     def d_qkv(self) -> int: ...
@@ -1401,6 +1758,14 @@ class TransformerVramStats:
     region2_saved_bytes: int
     region3_transient_bytes: int
     total_vram_bytes: int
+
+class TransformerMemoryStats:
+    vram: TransformerVramStats
+    host_opt_bytes: int
+    host_staging_bytes: int
+    total_host_bytes: int
+
+def plan_transformer_memory(cfg: Transformer4BitConfig) -> TransformerMemoryStats: ...
 
 class StepProfile:
     loss: float
@@ -1423,6 +1788,7 @@ class TransformerKernelStat:
 
 class Transformer4BitEngine:
     config: Transformer4BitConfig
+    memory_stats: TransformerMemoryStats
     def __init__(self, ctx: DeviceContext, cfg: Transformer4BitConfig) -> None: ...
     def effective_remat_policy(self) -> RematPolicy: ...
     def effective_lm_head_chunk_tokens(self) -> int: ...
@@ -1450,7 +1816,7 @@ class Transformer4BitEngine:
     ) -> Tuple[bytes, bytes]: ...
     def download_optimizer_state_numpy(
         self, name: str, stream: Optional[GpuStream] = None
-    ) -> Tuple[np.ndarray[Any, np.dtype[np.float32]], np.ndarray[Any, np.dtype[np.float32]]]: ...
+    ) -> Tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
     def upload_optimizer_state(
         self, name: str, m_data: Any, v_data: Any, stream: Optional[GpuStream] = None
     ) -> None: ...

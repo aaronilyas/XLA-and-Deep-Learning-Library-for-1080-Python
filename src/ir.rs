@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Mutex;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -10,7 +11,7 @@ use xla_ir::{
     RematConfig, RematDecision, RematResult, SavedTensorSpec, SeedGrad, TensorMeta, VramBreakdown,
 };
 
-use crate::error::map_ir_err;
+use crate::error::{map_ir_err, map_lock_err};
 
 // ============================================================================
 // DType & Q4Layout
@@ -461,16 +462,17 @@ impl PyGemmEpilogue {
 // ============================================================================
 
 #[pyclass(name = "GraphBuilder")]
-#[derive(Debug, Clone, Default)]
 pub struct PyGraphBuilder {
-    inner: Option<GraphBuilder>,
+    inner: Mutex<Option<GraphBuilder>>,
 }
 
 impl PyGraphBuilder {
-    fn builder(&mut self) -> PyResult<&mut GraphBuilder> {
-        self.inner
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("GraphBuilder has already been consumed by build()"))
+    fn with_builder<R>(&self, f: impl FnOnce(&mut GraphBuilder) -> PyResult<R>) -> PyResult<R> {
+        let mut guard = self.inner.lock().map_err(map_lock_err)?;
+        let b = guard.as_mut().ok_or_else(|| {
+            PyValueError::new_err("GraphBuilder has already been consumed by build()")
+        })?;
+        f(b)
     }
 }
 
@@ -479,21 +481,23 @@ impl PyGraphBuilder {
     #[new]
     pub fn new() -> Self {
         Self {
-            inner: Some(GraphBuilder::new()),
+            inner: Mutex::new(Some(GraphBuilder::new())),
         }
     }
 
-    pub fn __len__(&self) -> usize {
-        self.inner.as_ref().map_or(0, |b| b.len())
+    pub fn __len__(&self) -> PyResult<usize> {
+        let guard = self.inner.lock().map_err(map_lock_err)?;
+        Ok(guard.as_ref().map_or(0, |b| b.len()))
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.inner.as_ref().is_none_or(|b| b.is_empty())
+    pub fn is_empty(&self) -> PyResult<bool> {
+        let guard = self.inner.lock().map_err(map_lock_err)?;
+        Ok(guard.as_ref().is_none_or(|b| b.is_empty()))
     }
 
     pub fn meta(&self, id: PyNodeId) -> PyResult<PyTensorMeta> {
-        let b = self
-            .inner
+        let guard = self.inner.lock().map_err(map_lock_err)?;
+        let b = guard
             .as_ref()
             .ok_or_else(|| PyValueError::new_err("GraphBuilder already consumed"))?;
         b.meta(id.inner)
@@ -504,7 +508,7 @@ impl PyGraphBuilder {
 
     #[pyo3(signature = (name, shape, dtype=None))]
     pub fn input(
-        &mut self,
+        &self,
         name: &str,
         shape: Vec<usize>,
         dtype: Option<&Bound<'_, PyAny>>,
@@ -513,15 +517,12 @@ impl PyGraphBuilder {
             Some(obj) => extract_ir_dtype(obj)?,
             None => DType::F32,
         };
-        self.builder()?
-            .input(name, shape, dt)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| b.input(name, shape, dt).map(PyNodeId::from).map_err(map_ir_err))
     }
 
     #[pyo3(signature = (name, shape, dtype=None, trainable=true))]
     pub fn parameter(
-        &mut self,
+        &self,
         name: &str,
         shape: Vec<usize>,
         dtype: Option<&Bound<'_, PyAny>>,
@@ -531,26 +532,24 @@ impl PyGraphBuilder {
             Some(obj) => extract_ir_dtype(obj)?,
             None => DType::F32,
         };
-        self.builder()?
-            .parameter(name, shape, dt, trainable)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.parameter(name, shape, dt, trainable)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn constant(&mut self, value: f32) -> PyResult<PyNodeId> {
-        Ok(PyNodeId::from(self.builder()?.constant(value)))
+    pub fn constant(&self, value: f32) -> PyResult<PyNodeId> {
+        self.with_builder(|b| Ok(PyNodeId::from(b.constant(value))))
     }
 
-    pub fn full(&mut self, value: f32, shape: Vec<usize>) -> PyResult<PyNodeId> {
-        self.builder()?
-            .full(value, shape)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn full(&self, value: f32, shape: Vec<usize>) -> PyResult<PyNodeId> {
+        self.with_builder(|b| b.full(value, shape).map(PyNodeId::from).map_err(map_ir_err))
     }
 
     #[pyo3(signature = (lhs, rhs, transpose_lhs=false, transpose_rhs=false, epilogue=None))]
     pub fn gemm(
-        &mut self,
+        &self,
         lhs: PyNodeId,
         rhs: PyNodeId,
         transpose_lhs: bool,
@@ -558,191 +557,193 @@ impl PyGraphBuilder {
         epilogue: Option<PyGemmEpilogue>,
     ) -> PyResult<PyNodeId> {
         let ep = epilogue.map_or(GemmEpilogue::None, |e| e.inner);
-        self.builder()?
-            .gemm(lhs.inner, rhs.inner, transpose_lhs, transpose_rhs, ep)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.gemm(lhs.inner, rhs.inner, transpose_lhs, transpose_rhs, ep)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn matmul(&mut self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .matmul(lhs.inner, rhs.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn matmul(&self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.matmul(lhs.inner, rhs.inner)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn add(&mut self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .add(lhs.inner, rhs.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn add(&self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.add(lhs.inner, rhs.inner)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn mul(&mut self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .mul(lhs.inner, rhs.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn mul(&self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.mul(lhs.inner, rhs.inner)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn max(&mut self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .max(lhs.inner, rhs.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn max(&self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.max(lhs.inner, rhs.inner)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn sub(&mut self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .sub(lhs.inner, rhs.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn sub(&self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.sub(lhs.inner, rhs.inner)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn div(&mut self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .div(lhs.inner, rhs.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn div(&self, lhs: PyNodeId, rhs: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.div(lhs.inner, rhs.inner)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn neg(&mut self, input: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .neg(input.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn neg(&self, input: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| b.neg(input.inner).map(PyNodeId::from).map_err(map_ir_err))
     }
 
-    pub fn recip(&mut self, input: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .recip(input.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn recip(&self, input: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| b.recip(input.inner).map(PyNodeId::from).map_err(map_ir_err))
     }
 
-    pub fn exp(&mut self, input: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .exp(input.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn exp(&self, input: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| b.exp(input.inner).map(PyNodeId::from).map_err(map_ir_err))
     }
 
-    pub fn log(&mut self, input: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .log(input.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn log(&self, input: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| b.log(input.inner).map(PyNodeId::from).map_err(map_ir_err))
     }
 
-    pub fn rsqrt(&mut self, input: PyNodeId) -> PyResult<PyNodeId> {
-        self.builder()?
-            .rsqrt(input.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn rsqrt(&self, input: PyNodeId) -> PyResult<PyNodeId> {
+        self.with_builder(|b| b.rsqrt(input.inner).map(PyNodeId::from).map_err(map_ir_err))
     }
 
-    pub fn cast(&mut self, input: PyNodeId, to: &Bound<'_, PyAny>) -> PyResult<PyNodeId> {
+    pub fn cast(&self, input: PyNodeId, to: &Bound<'_, PyAny>) -> PyResult<PyNodeId> {
         let dt = extract_ir_dtype(to)?;
-        self.builder()?
-            .cast(input.inner, dt)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.cast(input.inner, dt)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
     pub fn where_op(
-        &mut self,
+        &self,
         cond: PyNodeId,
         on_true: PyNodeId,
         on_false: PyNodeId,
     ) -> PyResult<PyNodeId> {
-        self.builder()?
-            .where_op(cond.inner, on_true.inner, on_false.inner)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.where_op(cond.inner, on_true.inner, on_false.inner)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
     #[pyo3(signature = (input, axes, keep_dims=false))]
     pub fn sum(
-        &mut self,
+        &self,
         input: PyNodeId,
         axes: Vec<usize>,
         keep_dims: bool,
     ) -> PyResult<PyNodeId> {
-        self.builder()?
-            .sum(input.inner, axes, keep_dims)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.sum(input.inner, axes, keep_dims)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
     #[pyo3(signature = (input, axes, keep_dims=false))]
     pub fn max_reduce(
-        &mut self,
+        &self,
         input: PyNodeId,
         axes: Vec<usize>,
         keep_dims: bool,
     ) -> PyResult<PyNodeId> {
-        self.builder()?
-            .max_reduce(input.inner, axes, keep_dims)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.max_reduce(input.inner, axes, keep_dims)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn reshape(&mut self, input: PyNodeId, shape: Vec<usize>) -> PyResult<PyNodeId> {
-        self.builder()?
-            .reshape(input.inner, shape)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn reshape(&self, input: PyNodeId, shape: Vec<usize>) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.reshape(input.inner, shape)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn permute(&mut self, input: PyNodeId, dims: Vec<usize>) -> PyResult<PyNodeId> {
-        self.builder()?
-            .permute(input.inner, dims)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn permute(&self, input: PyNodeId, dims: Vec<usize>) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.permute(input.inner, dims)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn slice(&mut self, input: PyNodeId, ranges: Vec<(usize, usize)>) -> PyResult<PyNodeId> {
-        self.builder()?
-            .slice(input.inner, ranges)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn slice(&self, input: PyNodeId, ranges: Vec<(usize, usize)>) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.slice(input.inner, ranges)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn broadcast(&mut self, input: PyNodeId, shape: Vec<usize>) -> PyResult<PyNodeId> {
-        self.builder()?
-            .broadcast(input.inner, shape)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+    pub fn broadcast(&self, input: PyNodeId, shape: Vec<usize>) -> PyResult<PyNodeId> {
+        self.with_builder(|b| {
+            b.broadcast(input.inner, shape)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
     #[pyo3(signature = (input, padding, value=0.0))]
     pub fn pad(
-        &mut self,
+        &self,
         input: PyNodeId,
         padding: Vec<(usize, usize)>,
         value: f32,
     ) -> PyResult<PyNodeId> {
-        self.builder()?
-            .pad(input.inner, padding, value)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.pad(input.inner, padding, value)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
     pub fn boundary_export(
-        &mut self,
+        &self,
         input: PyNodeId,
         compress_to: &Bound<'_, PyAny>,
         scale: f32,
     ) -> PyResult<PyNodeId> {
         let dt = extract_ir_dtype(compress_to)?;
-        self.builder()?
-            .boundary_export(input.inner, dt, scale)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.boundary_export(input.inner, dt, scale)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
     pub fn boundary_import(
-        &mut self,
+        &self,
         input: PyNodeId,
         decompress_from: &Bound<'_, PyAny>,
         output_dtype: &Bound<'_, PyAny>,
@@ -750,17 +751,22 @@ impl PyGraphBuilder {
     ) -> PyResult<PyNodeId> {
         let df = extract_ir_dtype(decompress_from)?;
         let od = extract_ir_dtype(output_dtype)?;
-        self.builder()?
-            .boundary_import(input.inner, df, od, scale)
-            .map(PyNodeId::from)
-            .map_err(map_ir_err)
+        self.with_builder(|b| {
+            b.boundary_import(input.inner, df, od, scale)
+                .map(PyNodeId::from)
+                .map_err(map_ir_err)
+        })
     }
 
-    pub fn build(&mut self, outputs: Vec<PyNodeId>) -> PyResult<PyGraph> {
+    pub fn build(&self, outputs: Vec<PyNodeId>) -> PyResult<PyGraph> {
         let b = self
             .inner
+            .lock()
+            .map_err(map_lock_err)?
             .take()
-            .ok_or_else(|| PyValueError::new_err("GraphBuilder has already been consumed by build()"))?;
+            .ok_or_else(|| {
+                PyValueError::new_err("GraphBuilder has already been consumed by build()")
+            })?;
         let out_ids: Vec<NodeId> = outputs.into_iter().map(|n| n.inner).collect();
         b.build(out_ids).map(PyGraph::from).map_err(map_ir_err)
     }

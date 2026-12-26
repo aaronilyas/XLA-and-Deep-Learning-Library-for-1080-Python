@@ -5,9 +5,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use xla_codegen::{
-    dequantize_q4_host, quantize_q4_host, validate_q4_bytes, RematPolicy, StepProfile,
-    TargetArch, Transformer4BitConfig, Transformer4BitEngine, TransformerKernelStat,
-    TransformerVramStats,
+    dequantize_q4_host, plan_transformer_memory, quantize_q4_host, validate_q4_bytes,
+    OptimizerKind, RematPolicy, StepProfile, TargetArch, Transformer4BitConfig,
+    Transformer4BitEngine, TransformerKernelStat, TransformerMemoryStats, TransformerVramStats,
 };
 use xla_ir::DType;
 use xla_runtime::{DeviceContext, StreamKind};
@@ -20,7 +20,7 @@ use crate::interop::{
     PyLoadCheckpointOptions, PyLoadedCheckpoint, PySafetensorsExportOptions, PySafetensorsHeader,
     PyTrainingCheckpointMeta, PyTransformerTensorDesc,
 };
-use crate::kernels::PyAdamWParams;
+use crate::kernels::{PyAdamWParams, PyOptimizerKind};
 use crate::runtime::{PyDeviceContext, PyGpuStream, PyJitStats};
 
 // ============================================================================
@@ -116,7 +116,11 @@ impl PyTransformer4BitConfig {
         f16_residual=true,
         lm_head_chunk_tokens=2048,
         num_slots=1,
-        arch=PyTargetArch::Sm61
+        arch=PyTargetArch::Sm61,
+        optimizer_kind=PyOptimizerKind::AdamWFp32,
+        q4_embeddings=false,
+        tie_embeddings=false,
+        max_host_ram_bytes=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -140,6 +144,10 @@ impl PyTransformer4BitConfig {
         lm_head_chunk_tokens: usize,
         num_slots: usize,
         arch: PyTargetArch,
+        optimizer_kind: PyOptimizerKind,
+        q4_embeddings: bool,
+        tie_embeddings: bool,
+        max_host_ram_bytes: Option<usize>,
     ) -> PyResult<Self> {
         let cfg = Transformer4BitConfig {
             vocab_size,
@@ -159,6 +167,10 @@ impl PyTransformer4BitConfig {
             streaming_optimizer,
             f16_gate_up,
             f16_residual,
+            optimizer_kind: optimizer_kind.to_rust(),
+            q4_embeddings,
+            tie_embeddings,
+            max_host_ram_bytes,
             lm_head_chunk_tokens,
             num_slots,
             arch: arch.to_rust(),
@@ -239,6 +251,30 @@ impl PyTransformer4BitConfig {
         Self { inner }
     }
 
+    pub fn with_optimizer_kind(&self, kind: PyOptimizerKind) -> Self {
+        Self {
+            inner: self.inner.with_optimizer_kind(kind.to_rust()),
+        }
+    }
+
+    pub fn with_q4_embeddings(&self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with_q4_embeddings(enabled),
+        }
+    }
+
+    pub fn with_tie_embeddings(&self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with_tie_embeddings(enabled),
+        }
+    }
+
+    pub fn with_max_host_ram_bytes(&self, max_bytes: Option<usize>) -> Self {
+        Self {
+            inner: self.inner.with_max_host_ram_bytes(max_bytes),
+        }
+    }
+
     pub fn validate(&self) -> PyResult<()> {
         self.inner.validate().map_err(map_codegen_err)
     }
@@ -315,6 +351,22 @@ impl PyTransformer4BitConfig {
     pub fn arch(&self) -> PyTargetArch {
         PyTargetArch::from_rust(self.inner.arch)
     }
+    #[getter]
+    pub fn optimizer_kind(&self) -> PyOptimizerKind {
+        PyOptimizerKind::from_rust(self.inner.optimizer_kind)
+    }
+    #[getter]
+    pub fn q4_embeddings(&self) -> bool {
+        self.inner.q4_embeddings
+    }
+    #[getter]
+    pub fn tie_embeddings(&self) -> bool {
+        self.inner.tie_embeddings
+    }
+    #[getter]
+    pub fn max_host_ram_bytes(&self) -> Option<usize> {
+        self.inner.max_host_ram_bytes
+    }
 }
 
 #[pyclass(name = "TransformerVramStats", from_py_object)]
@@ -360,6 +412,52 @@ impl PyTransformerVramStats {
             self.region3_transient_bytes
         )
     }
+}
+
+#[pyclass(name = "TransformerMemoryStats", from_py_object)]
+#[derive(Debug, Clone, Copy)]
+pub struct PyTransformerMemoryStats {
+    #[pyo3(get)]
+    pub vram: PyTransformerVramStats,
+    #[pyo3(get)]
+    pub host_opt_bytes: usize,
+    #[pyo3(get)]
+    pub host_staging_bytes: usize,
+    #[pyo3(get)]
+    pub total_host_bytes: usize,
+}
+
+impl From<TransformerMemoryStats> for PyTransformerMemoryStats {
+    fn from(s: TransformerMemoryStats) -> Self {
+        Self {
+            vram: PyTransformerVramStats::from(s.vram),
+            host_opt_bytes: s.host_opt_bytes,
+            host_staging_bytes: s.host_staging_bytes,
+            total_host_bytes: s.total_host_bytes,
+        }
+    }
+}
+
+#[pymethods]
+impl PyTransformerMemoryStats {
+    pub fn __repr__(&self) -> String {
+        format!(
+            "TransformerMemoryStats(vram={:.2} MiB, host_opt={:.2} MiB, host_staging={:.2} MiB, total_host={:.2} MiB)",
+            self.vram.total_vram_bytes as f64 / (1024.0 * 1024.0),
+            self.host_opt_bytes as f64 / (1024.0 * 1024.0),
+            self.host_staging_bytes as f64 / (1024.0 * 1024.0),
+            self.total_host_bytes as f64 / (1024.0 * 1024.0),
+        )
+    }
+}
+
+#[pyfunction(name = "plan_transformer_memory")]
+pub fn py_plan_transformer_memory(
+    cfg: PyTransformer4BitConfig,
+) -> PyResult<PyTransformerMemoryStats> {
+    plan_transformer_memory(&cfg.inner)
+        .map(PyTransformerMemoryStats::from)
+        .map_err(map_codegen_err)
 }
 
 #[pyclass(name = "StepProfile", from_py_object)]
@@ -492,6 +590,17 @@ fn bytes_to_f32_numpy<'py>(
     Ok(arr)
 }
 
+fn bytes_to_u8_numpy<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+    let arr = alloc_numpy_array(py, &[bytes.len()], "uint8")?;
+    let out = BorrowedMutBytes::from_obj(&arr)?;
+    if !bytes.is_empty() {
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.send_mut_ptr().0, bytes.len()) };
+        dst.copy_from_slice(bytes);
+    }
+    drop(out);
+    Ok(arr)
+}
+
 #[pyclass(name = "Transformer4BitEngine")]
 pub struct PyTransformer4BitEngine {
     inner: Arc<Mutex<Transformer4BitEngine>>,
@@ -542,6 +651,13 @@ impl PyTransformer4BitEngine {
     pub fn vram_stats(&self) -> PyResult<PyTransformerVramStats> {
         Ok(PyTransformerVramStats::from(
             self.inner.lock().map_err(map_lock_err)?.vram_stats(),
+        ))
+    }
+
+    #[getter]
+    pub fn memory_stats(&self) -> PyResult<PyTransformerMemoryStats> {
+        Ok(PyTransformerMemoryStats::from(
+            self.inner.lock().map_err(map_lock_err)?.memory_stats(),
         ))
     }
 
@@ -801,10 +917,31 @@ impl PyTransformer4BitEngine {
             g.download_optimizer_state(&name_s, ctx.stream(sk))
                 .map_err(map_codegen_err)
         })?;
-        Ok((
-            bytes_to_f32_numpy(py, &m, &desc.shape)?,
-            bytes_to_f32_numpy(py, &v, &desc.shape)?,
-        ))
+        match self.cfg.optimizer_kind {
+            OptimizerKind::AdamWFp32 => Ok((
+                bytes_to_f32_numpy(py, &m, &desc.shape)?,
+                bytes_to_f32_numpy(py, &v, &desc.shape)?,
+            )),
+            OptimizerKind::Adafactor => {
+                if !m.len().is_multiple_of(4) || !v.len().is_multiple_of(4) {
+                    return Err(PyValueError::new_err(format!(
+                        "Adafactor optimizer state byte lengths must be multiples of 4, got ({}, {})",
+                        m.len(),
+                        v.len()
+                    )));
+                }
+                Ok((
+                    bytes_to_f32_numpy(py, &m, &[m.len() / 4])?,
+                    bytes_to_f32_numpy(py, &v, &[v.len() / 4])?,
+                ))
+            }
+            OptimizerKind::AdamW8Bit
+            | OptimizerKind::AdamW8BitCpuOffload
+            | OptimizerKind::AdamW4Bit
+            | OptimizerKind::AdamW4BitCpuOffload => {
+                Ok((bytes_to_u8_numpy(py, &m)?, bytes_to_u8_numpy(py, &v)?))
+            }
+        }
     }
 
     #[pyo3(signature = (name, m_data, v_data, stream=None))]
@@ -1185,9 +1322,11 @@ pub fn register_transformer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRematPolicy>()?;
     m.add_class::<PyTransformer4BitConfig>()?;
     m.add_class::<PyTransformerVramStats>()?;
+    m.add_class::<PyTransformerMemoryStats>()?;
     m.add_class::<PyStepProfile>()?;
     m.add_class::<PyTransformerKernelStat>()?;
     m.add_class::<PyTransformer4BitEngine>()?;
+    m.add_function(wrap_pyfunction!(py_plan_transformer_memory, m)?)?;
     m.add_function(wrap_pyfunction!(py_quantize_q4_host, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequantize_q4_host, m)?)?;
     m.add_function(wrap_pyfunction!(py_validate_q4_bytes, m)?)?;

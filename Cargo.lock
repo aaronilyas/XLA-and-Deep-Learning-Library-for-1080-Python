@@ -178,7 +178,6 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 [[package]]
 name = "xla-codegen"
 version = "0.1.0"
-source = "git+https://github.com/aaronilyas/XLA-and-Deep-Learning-Library-for-1080?branch=main#84be2be39dea2269c932459b7d414f72224c2a72"
 dependencies = [
  "thiserror",
  "xla-ir",
@@ -188,7 +187,6 @@ dependencies = [
 [[package]]
 name = "xla-cpu-ref"
 version = "0.1.0"
-source = "git+https://github.com/aaronilyas/XLA-and-Deep-Learning-Library-for-1080?branch=main#84be2be39dea2269c932459b7d414f72224c2a72"
 dependencies = [
  "thiserror",
  "xla-ir",
@@ -197,7 +195,6 @@ dependencies = [
 [[package]]
 name = "xla-ir"
 version = "0.1.0"
-source = "git+https://github.com/aaronilyas/XLA-and-Deep-Learning-Library-for-1080?branch=main#84be2be39dea2269c932459b7d414f72224c2a72"
 dependencies = [
  "thiserror",
 ]
@@ -205,7 +202,6 @@ dependencies = [
 [[package]]
 name = "xla-runtime"
 version = "0.1.0"
-source = "git+https://github.com/aaronilyas/XLA-and-Deep-Learning-Library-for-1080?branch=main#84be2be39dea2269c932459b7d414f72224c2a72"
 dependencies = [
  "cudarc",
  "thiserror",

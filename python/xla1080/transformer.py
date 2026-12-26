@@ -19,6 +19,7 @@ from xla1080._core import (
     GpuStream,
     LoadCheckpointOptions,
     LoadedCheckpoint,
+    OptimizerKind,
     RematPolicy,
     SafetensorsDType,
     SafetensorsExportOptions,
@@ -29,6 +30,7 @@ from xla1080._core import (
     Transformer4BitConfig,
     Transformer4BitEngine,
     TransformerKernelStat,
+    TransformerMemoryStats,
     TransformerVramStats,
 )
 
@@ -63,6 +65,10 @@ class TransformerTrainer:
         f16_gate_up: bool = True,
         f16_residual: bool = True,
         arch: Optional[TargetArch] = None,
+        optimizer_kind: Optional[OptimizerKind] = None,
+        q4_embeddings: bool = False,
+        tie_embeddings: bool = False,
+        max_host_ram_bytes: Optional[int] = None,
     ) -> "TransformerTrainer":
         resolved_arch = arch if arch is not None else (
             TargetArch.Sm61 if ctx.default_arch() == "sm_61" else TargetArch.Sm52
@@ -76,6 +82,14 @@ class TransformerTrainer:
             .with_f16_gate_up(f16_gate_up)
             .with_f16_residual(f16_residual)
         )
+        if optimizer_kind is not None:
+            cfg = cfg.with_optimizer_kind(optimizer_kind)
+        if q4_embeddings:
+            cfg = cfg.with_q4_embeddings(True)
+        if tie_embeddings:
+            cfg = cfg.with_tie_embeddings(True)
+        if max_host_ram_bytes is not None:
+            cfg = cfg.with_max_host_ram_bytes(max_host_ram_bytes)
         return cls(ctx, cfg)
 
     def __enter__(self) -> "TransformerTrainer":
@@ -88,6 +102,10 @@ class TransformerTrainer:
     @property
     def vram_stats(self) -> TransformerVramStats:
         return self.engine.vram_stats()
+
+    @property
+    def memory_stats(self) -> TransformerMemoryStats:
+        return self.engine.memory_stats
 
     def jit_kernel_stats(self) -> List[TransformerKernelStat]:
         return self.engine.jit_kernel_stats()
