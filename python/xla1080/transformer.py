@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -12,6 +12,8 @@ from xla1080._core import (
     ApplyGradsResult,
     CheckpointHeader,
     CheckpointMode,
+    DecodeSession,
+    DecodeStepOutput,
     DeviceContext,
     EvalLogprobsResult,
     GenerateBatchResult,
@@ -25,10 +27,12 @@ from xla1080._core import (
     LoadCheckpointOptions,
     LoadedCheckpoint,
     OptimizerKind,
+    PrefillStats,
     RematPolicy,
     SafetensorsDType,
     SafetensorsExportOptions,
     SafetensorsHeader,
+    SampleConfig,
     StepProfile,
     TargetArch,
     TrainingCheckpointMeta,
@@ -287,6 +291,8 @@ def llama_config(
     arch: Optional[ArchLike] = None,
     ctx: Optional[DeviceContext] = None,
     vocab_size: Optional[int] = None,
+    inference_only: bool = False,
+    skip_weight_init: bool = False,
 ) -> Transformer4BitConfig:
     """Build a verified Llama/SmolLM3-style `Transformer4BitConfig` from a preset (`'100m'`, `'1b'`, `'2.5b'`, `'smollm3-3b'`, `'4b'`, `'7b'`, `'10b'`)."""
     key = size.strip().lower()
@@ -347,6 +353,8 @@ def llama_config(
         max_host_ram_bytes=resolved_max_ram,
         no_rope_layer_interval=resolved_nope,
         lm_head_vocab_tile=resolved_tile,
+        inference_only=inference_only,
+        skip_weight_init=skip_weight_init,
     )
 
 
@@ -529,6 +537,48 @@ class TransformerTrainer:
         else:
             self.step = max(self.step, opt.step)
         return self.engine.train_step_profiled(tokens, targets, opt)
+
+    def train_step_weighted(
+        self,
+        tokens: np.ndarray,
+        targets: np.ndarray,
+        token_weights: np.ndarray,
+        lr: float = 1e-3,
+        beta1: float = 0.9,
+        beta2: float = 0.999,
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        grad_scale: float = 1.0,
+        opt: Optional[AdamWParams] = None,
+    ) -> WeightedStepResult:
+        if opt is None:
+            self.step += 1
+            opt = AdamWParams(
+                lr=lr,
+                beta1=beta1,
+                beta2=beta2,
+                eps=eps,
+                weight_decay=weight_decay,
+                step=self.step,
+                grad_scale=grad_scale,
+                rng_seed=(self.step * 0x9E3779B9) & 0xFFFFFFFF,
+            )
+        else:
+            self.step = max(self.step, opt.step)
+        return self.engine.train_step_weighted(tokens, targets, token_weights, opt)
+
+    def zero_accumulated_grads(self) -> None:
+        self.engine.zero_accumulated_grads()
+
+    def export_raw_weights(self, stream: Optional[GpuStream] = None) -> bytes:
+        return self.engine.export_raw_weights(stream=stream)
+
+    def import_raw_weights(
+        self,
+        data: Union[bytes, bytearray, memoryview],
+        stream: Optional[GpuStream] = None,
+    ) -> None:
+        self.engine.import_raw_weights(data, stream=stream)
 
     def eval_loss(self, tokens: np.ndarray, targets: np.ndarray) -> float:
         return self.engine.eval_loss(tokens, targets)
@@ -740,3 +790,31 @@ def train_llama(
         vram_headroom=vram_headroom,
         ram_headroom=ram_headroom,
     )
+
+
+def stream_generate(
+    session: DecodeSession,
+    engine: Transformer4BitEngine,
+    ctx: DeviceContext,
+    prompt_tokens: Sequence[int],
+    sample_cfg: Optional[SampleConfig] = None,
+    max_new_tokens: int = 256,
+    chunk_size: Optional[int] = None,
+    on_prefill: Optional[Callable[[PrefillStats], None]] = None,
+) -> Iterator[DecodeStepOutput]:
+    """Yield `DecodeStepOutput` token-by-token from a persistent `DecodeSession`.
+
+    Prefills `prompt_tokens` (automatically reusing any cached prefix), invokes optional
+    `on_prefill(stats)`, then executes `session.step(...)` lazily on each `next()` call until
+    `max_new_tokens` is reached or `out.is_stop` is `True`.
+    """
+    cfg = sample_cfg if sample_cfg is not None else SampleConfig()
+    cfg.validate()
+    stats = session.prefill(engine, ctx, list(prompt_tokens), chunk_size=chunk_size)
+    if on_prefill is not None:
+        on_prefill(stats)
+    for _ in range(max_new_tokens):
+        out = session.step(engine, ctx, cfg)
+        yield out
+        if out.is_stop:
+            break

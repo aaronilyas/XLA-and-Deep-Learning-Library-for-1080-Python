@@ -1,15 +1,15 @@
 use std::sync::{Arc, Mutex};
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBool, PyBytes, PyType};
 
 use xla_codegen::{
     dequantize_q4_host, kv_cache_bytes, plan_transformer_memory, quantize_q4_host,
-    validate_q4_bytes, ApplyGradsResult, EvalLogprobsResult, GenerateBatchResult, GenerateConfig,
-    OptimizerKind, RematPolicy, StepProfile, TargetArch, Transformer4BitConfig,
-    Transformer4BitEngine, TransformerKernelStat, TransformerMemoryStats, TransformerVramStats,
-    WeightedStepResult, IGNORE_TARGET_ID,
+    validate_q4_bytes, ApplyGradsResult, DecodeSession, DecodeStepOutput, EvalLogprobsResult,
+    GenerateBatchResult, GenerateConfig, OptimizerKind, PrefillStats, RematPolicy, SampleConfig,
+    StepProfile, TargetArch, Transformer4BitConfig, Transformer4BitEngine, TransformerKernelStat,
+    TransformerMemoryStats, TransformerVramStats, WeightedStepResult, IGNORE_TARGET_ID,
 };
 use xla_ir::DType;
 use xla_runtime::{DeviceContext, StreamKind};
@@ -126,7 +126,9 @@ impl PyTransformer4BitConfig {
         tie_embeddings=false,
         max_host_ram_bytes=None,
         no_rope_layer_interval=None,
-        lm_head_vocab_tile=0
+        lm_head_vocab_tile=0,
+        inference_only=false,
+        skip_weight_init=false
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -156,6 +158,8 @@ impl PyTransformer4BitConfig {
         max_host_ram_bytes: Option<usize>,
         no_rope_layer_interval: Option<usize>,
         lm_head_vocab_tile: usize,
+        inference_only: bool,
+        skip_weight_init: bool,
     ) -> PyResult<Self> {
         let target_arch = extract_target_arch_default(arch, xla_codegen::TargetArch::Sm61)?;
         let cfg = Transformer4BitConfig {
@@ -185,6 +189,8 @@ impl PyTransformer4BitConfig {
             lm_head_vocab_tile,
             num_slots,
             arch: target_arch,
+            inference_only,
+            skip_weight_init,
         };
         cfg.validate().map_err(map_codegen_err)?;
         Ok(Self { inner: cfg })
@@ -313,6 +319,18 @@ impl PyTransformer4BitConfig {
         }
     }
 
+    pub fn with_inference_only(&self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with_inference_only(enabled),
+        }
+    }
+
+    pub fn with_skip_weight_init(&self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with_skip_weight_init(enabled),
+        }
+    }
+
     pub fn is_nope_layer(&self, layer_idx: usize) -> bool {
         self.inner.is_nope_layer(layer_idx)
     }
@@ -428,6 +446,14 @@ impl PyTransformer4BitConfig {
     #[getter]
     pub fn rms_eps(&self) -> f32 {
         self.inner.rms_eps
+    }
+    #[getter]
+    pub fn inference_only(&self) -> bool {
+        self.inner.inference_only
+    }
+    #[getter]
+    pub fn skip_weight_init(&self) -> bool {
+        self.inner.skip_weight_init
     }
 }
 
@@ -1055,6 +1081,62 @@ impl PyTransformer4BitEngine {
     #[getter]
     pub fn config(&self) -> PyTransformer4BitConfig {
         PyTransformer4BitConfig { inner: self.cfg }
+    }
+
+    #[getter]
+    pub fn is_inference_only(&self) -> bool {
+        self.cfg.inference_only
+    }
+
+    pub fn region1_weights_bytes(&self) -> PyResult<usize> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(map_lock_err)?
+            .region1_weights_bytes())
+    }
+
+    #[pyo3(signature = (stream=None))]
+    pub fn export_raw_weights<'py>(
+        &self,
+        py: Python<'py>,
+        stream: Option<&PyGpuStream>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        let sk = stream.map_or(StreamKind::Compute, |s| s.kind_raw());
+        let bytes = py.detach(move || {
+            let g = inner.lock().map_err(map_lock_err)?;
+            g.export_raw_weights(ctx.stream(sk))
+                .map_err(map_codegen_err)
+        })?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    #[pyo3(signature = (data, stream=None))]
+    pub fn import_raw_weights(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        stream: Option<&PyGpuStream>,
+    ) -> PyResult<()> {
+        let b = BorrowedBytes::from_obj(data)?;
+        let ptr = b.send_ptr();
+        let len = b.len();
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        let sk = stream.map_or(StreamKind::Compute, |s| s.kind_raw());
+        py.detach(move || {
+            let ptr = ptr;
+            let bytes = if len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(ptr.0, len) }
+            };
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.import_raw_weights(bytes, ctx.stream(sk))
+                .map_err(map_codegen_err)
+        })
     }
 
     pub fn effective_remat_policy(&self) -> PyResult<PyRematPolicy> {
@@ -1969,6 +2051,426 @@ impl PyTransformer4BitEngine {
     }
 }
 
+// ============================================================================
+// SampleConfig, PrefillStats, DecodeStepOutput, DecodeSession
+// ============================================================================
+
+fn default_py_sample_config() -> SampleConfig {
+    SampleConfig {
+        temperature: 0.8,
+        top_k: 50,
+        top_p: 0.95,
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: Vec::new(),
+        seed: 42,
+    }
+}
+
+#[pyclass(name = "SampleConfig", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PySampleConfig {
+    pub inner: SampleConfig,
+}
+
+#[pymethods]
+impl PySampleConfig {
+    #[new]
+    #[pyo3(signature = (
+        temperature=0.8,
+        top_k=50,
+        top_p=0.95,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        stop_token_ids=None,
+        seed=42
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        min_p: f32,
+        repetition_penalty: f32,
+        stop_token_ids: Option<Vec<u32>>,
+        seed: u64,
+    ) -> Self {
+        Self {
+            inner: SampleConfig {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty,
+                stop_token_ids: stop_token_ids.unwrap_or_default(),
+                seed,
+            },
+        }
+    }
+
+    #[classmethod]
+    pub fn greedy(_cls: &Bound<'_, PyType>) -> Self {
+        Self {
+            inner: SampleConfig::greedy(),
+        }
+    }
+
+    pub fn validate(&self) -> PyResult<()> {
+        self.inner.validate().map_err(map_codegen_err)
+    }
+
+    #[getter]
+    pub fn temperature(&self) -> f32 {
+        self.inner.temperature
+    }
+    #[getter]
+    pub fn top_k(&self) -> usize {
+        self.inner.top_k
+    }
+    #[getter]
+    pub fn top_p(&self) -> f32 {
+        self.inner.top_p
+    }
+    #[getter]
+    pub fn min_p(&self) -> f32 {
+        self.inner.min_p
+    }
+    #[getter]
+    pub fn repetition_penalty(&self) -> f32 {
+        self.inner.repetition_penalty
+    }
+    #[getter]
+    pub fn stop_token_ids(&self) -> Vec<u32> {
+        self.inner.stop_token_ids.clone()
+    }
+    #[getter]
+    pub fn seed(&self) -> u64 {
+        self.inner.seed
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!(
+            "SampleConfig(temperature={}, top_k={}, top_p={}, min_p={}, repetition_penalty={}, stop_token_ids={:?}, seed={})",
+            self.inner.temperature,
+            self.inner.top_k,
+            self.inner.top_p,
+            self.inner.min_p,
+            self.inner.repetition_penalty,
+            self.inner.stop_token_ids,
+            self.inner.seed,
+        )
+    }
+}
+
+#[pyclass(name = "PrefillStats", from_py_object)]
+#[derive(Debug, Clone, Copy)]
+pub struct PyPrefillStats {
+    #[pyo3(get)]
+    pub prompt_tokens: usize,
+    #[pyo3(get)]
+    pub reused_tokens: usize,
+    #[pyo3(get)]
+    pub prefilled_tokens: usize,
+    #[pyo3(get)]
+    pub kv_len: usize,
+    #[pyo3(get)]
+    pub prefill_ms: f64,
+}
+
+impl From<PrefillStats> for PyPrefillStats {
+    fn from(s: PrefillStats) -> Self {
+        Self {
+            prompt_tokens: s.prompt_tokens,
+            reused_tokens: s.reused_tokens,
+            prefilled_tokens: s.prefilled_tokens,
+            kv_len: s.kv_len,
+            prefill_ms: s.prefill_ms,
+        }
+    }
+}
+
+#[pymethods]
+impl PyPrefillStats {
+    pub fn __repr__(&self) -> String {
+        format!(
+            "PrefillStats(prompt_tokens={}, reused_tokens={}, prefilled_tokens={}, kv_len={}, prefill_ms={:.3})",
+            self.prompt_tokens,
+            self.reused_tokens,
+            self.prefilled_tokens,
+            self.kv_len,
+            self.prefill_ms,
+        )
+    }
+}
+
+#[pyclass(name = "DecodeStepOutput", from_py_object)]
+#[derive(Debug, Clone, Copy)]
+pub struct PyDecodeStepOutput {
+    #[pyo3(get)]
+    pub token_id: u32,
+    #[pyo3(get)]
+    pub logprob: f32,
+    #[pyo3(get)]
+    pub entropy: f32,
+    #[pyo3(get)]
+    pub is_stop: bool,
+    #[pyo3(get)]
+    pub kv_len: usize,
+}
+
+impl From<DecodeStepOutput> for PyDecodeStepOutput {
+    fn from(o: DecodeStepOutput) -> Self {
+        Self {
+            token_id: o.token_id,
+            logprob: o.logprob,
+            entropy: o.entropy,
+            is_stop: o.is_stop,
+            kv_len: o.kv_len,
+        }
+    }
+}
+
+#[pymethods]
+impl PyDecodeStepOutput {
+    pub fn __repr__(&self) -> String {
+        format!(
+            "DecodeStepOutput(token_id={}, logprob={:.4}, entropy={:.4}, is_stop={}, kv_len={})",
+            self.token_id, self.logprob, self.entropy, self.is_stop, self.kv_len,
+        )
+    }
+}
+
+#[pyclass(name = "DecodeSession")]
+pub struct PyDecodeSession {
+    inner: Arc<Mutex<DecodeSession>>,
+    // MUST remain last for CUDA drop order safety.
+    _ctx: Arc<DeviceContext>,
+}
+
+#[pymethods]
+impl PyDecodeSession {
+    #[new]
+    pub fn new(
+        py: Python<'_>,
+        ctx: &PyDeviceContext,
+        engine: &PyTransformer4BitEngine,
+        max_kv_len: usize,
+    ) -> PyResult<Self> {
+        let inner_ctx = Arc::clone(&ctx.inner);
+        let eng_inner = Arc::clone(&engine.inner);
+        let session = py.detach(move || {
+            let eng = eng_inner.lock().map_err(map_lock_err)?;
+            DecodeSession::new(&inner_ctx, &eng, max_kv_len).map_err(map_codegen_err)
+        })?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(session)),
+            _ctx: Arc::clone(&ctx.inner),
+        })
+    }
+
+    #[getter]
+    pub fn max_kv_len(&self) -> PyResult<usize> {
+        Ok(self.inner.lock().map_err(map_lock_err)?.max_kv_len())
+    }
+
+    #[getter]
+    pub fn kv_len(&self) -> PyResult<usize> {
+        Ok(self.inner.lock().map_err(map_lock_err)?.kv_len())
+    }
+
+    #[getter]
+    pub fn kv_cache_bytes(&self) -> PyResult<usize> {
+        Ok(self.inner.lock().map_err(map_lock_err)?.kv_cache_bytes())
+    }
+
+    #[getter]
+    pub fn pinned_prefix_len(&self) -> PyResult<usize> {
+        Ok(self.inner.lock().map_err(map_lock_err)?.pinned_prefix_len())
+    }
+
+    #[getter]
+    pub fn cached_tokens(&self) -> PyResult<Vec<u32>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(map_lock_err)?
+            .cached_tokens()
+            .to_vec())
+    }
+
+    #[getter]
+    pub fn has_last_logits(&self) -> PyResult<bool> {
+        Ok(self.inner.lock().map_err(map_lock_err)?.has_last_logits())
+    }
+
+    pub fn set_pinned_prefix_len(&self, length: usize) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(map_lock_err)?
+            .set_pinned_prefix_len(length);
+        Ok(())
+    }
+
+    pub fn reset(&self) -> PyResult<()> {
+        self.inner.lock().map_err(map_lock_err)?.reset();
+        Ok(())
+    }
+
+    pub fn reset_seed(&self, seed: u64) -> PyResult<()> {
+        self.inner.lock().map_err(map_lock_err)?.reset_seed(seed);
+        Ok(())
+    }
+
+    pub fn truncate(&self, new_len: usize) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(map_lock_err)?
+            .truncate(new_len)
+            .map_err(map_codegen_err)
+    }
+
+    #[pyo3(signature = (engine, ctx, prompt_tokens, chunk_size=None))]
+    pub fn prefill(
+        &self,
+        py: Python<'_>,
+        engine: &PyTransformer4BitEngine,
+        ctx: &PyDeviceContext,
+        prompt_tokens: Vec<u32>,
+        chunk_size: Option<usize>,
+    ) -> PyResult<PyPrefillStats> {
+        let sess = Arc::clone(&self.inner);
+        let eng = Arc::clone(&engine.inner);
+        let inner_ctx = Arc::clone(&ctx.inner);
+        let stats = py.detach(move || {
+            let mut s = sess.lock().map_err(map_lock_err)?;
+            let mut e = eng.lock().map_err(map_lock_err)?;
+            s.prefill(&mut e, &inner_ctx, &prompt_tokens, chunk_size)
+                .map_err(map_codegen_err)
+        })?;
+        Ok(PyPrefillStats::from(stats))
+    }
+
+    #[pyo3(signature = (engine, ctx, new_tokens, chunk_size=None))]
+    pub fn compact_suffix(
+        &self,
+        py: Python<'_>,
+        engine: &PyTransformer4BitEngine,
+        ctx: &PyDeviceContext,
+        new_tokens: Vec<u32>,
+        chunk_size: Option<usize>,
+    ) -> PyResult<PyPrefillStats> {
+        let sess = Arc::clone(&self.inner);
+        let eng = Arc::clone(&engine.inner);
+        let inner_ctx = Arc::clone(&ctx.inner);
+        let stats = py.detach(move || {
+            let mut s = sess.lock().map_err(map_lock_err)?;
+            let mut e = eng.lock().map_err(map_lock_err)?;
+            s.compact_suffix(&mut e, &inner_ctx, &new_tokens, chunk_size)
+                .map_err(map_codegen_err)
+        })?;
+        Ok(PyPrefillStats::from(stats))
+    }
+
+    #[pyo3(signature = (engine, ctx, sample_cfg=None))]
+    pub fn step(
+        &self,
+        py: Python<'_>,
+        engine: &PyTransformer4BitEngine,
+        ctx: &PyDeviceContext,
+        sample_cfg: Option<PySampleConfig>,
+    ) -> PyResult<PyDecodeStepOutput> {
+        let cfg = sample_cfg
+            .map(|c| c.inner)
+            .unwrap_or_else(default_py_sample_config);
+        let sess = Arc::clone(&self.inner);
+        let eng = Arc::clone(&engine.inner);
+        let inner_ctx = Arc::clone(&ctx.inner);
+        let out = py.detach(move || {
+            let mut s = sess.lock().map_err(map_lock_err)?;
+            let mut e = eng.lock().map_err(map_lock_err)?;
+            s.step(&mut e, &inner_ctx, &cfg).map_err(map_codegen_err)
+        })?;
+        Ok(PyDecodeStepOutput::from(out))
+    }
+
+    #[pyo3(signature = (
+        engine,
+        ctx,
+        prompt_tokens,
+        sample_cfg=None,
+        max_new_tokens=256,
+        chunk_size=None,
+        on_token=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream(
+        &self,
+        py: Python<'_>,
+        engine: &PyTransformer4BitEngine,
+        ctx: &PyDeviceContext,
+        prompt_tokens: Vec<u32>,
+        sample_cfg: Option<PySampleConfig>,
+        max_new_tokens: usize,
+        chunk_size: Option<usize>,
+        on_token: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(PyPrefillStats, Vec<PyDecodeStepOutput>)> {
+        if let Some(cb) = on_token {
+            if !cb.is_callable() {
+                return Err(PyTypeError::new_err("on_token must be callable"));
+            }
+        }
+        let cfg = sample_cfg
+            .map(|c| c.inner)
+            .unwrap_or_else(default_py_sample_config);
+        cfg.validate().map_err(map_codegen_err)?;
+
+        let sess = Arc::clone(&self.inner);
+        let eng = Arc::clone(&engine.inner);
+        let inner_ctx = Arc::clone(&ctx.inner);
+
+        let pf = py.detach(|| {
+            let mut s = sess.lock().map_err(map_lock_err)?;
+            let mut e = eng.lock().map_err(map_lock_err)?;
+            s.prefill(&mut e, &inner_ctx, &prompt_tokens, chunk_size)
+                .map_err(map_codegen_err)
+        })?;
+
+        let mut outputs = Vec::with_capacity(max_new_tokens.min(1024));
+        for _ in 0..max_new_tokens {
+            let out = py.detach(|| {
+                let mut s = sess.lock().map_err(map_lock_err)?;
+                let mut e = eng.lock().map_err(map_lock_err)?;
+                s.step(&mut e, &inner_ctx, &cfg).map_err(map_codegen_err)
+            })?;
+            let py_out = PyDecodeStepOutput::from(out);
+            outputs.push(py_out);
+
+            if let Some(cb) = on_token {
+                let ret = cb.call1((py_out,))?;
+                if ret.is_instance_of::<PyBool>() && !ret.extract::<bool>()? {
+                    break;
+                }
+            }
+            if py_out.is_stop {
+                break;
+            }
+        }
+
+        Ok((PyPrefillStats::from(pf), outputs))
+    }
+
+    pub fn __repr__(&self) -> PyResult<String> {
+        let g = self.inner.lock().map_err(map_lock_err)?;
+        Ok(format!(
+            "DecodeSession(kv_len={}/{}, pinned={}, kv_cache_mib={:.2})",
+            g.kv_len(),
+            g.max_kv_len(),
+            g.pinned_prefix_len(),
+            g.kv_cache_bytes() as f64 / (1024.0 * 1024.0),
+        ))
+    }
+}
+
 #[pyfunction(name = "kv_cache_bytes")]
 pub fn py_kv_cache_bytes(
     n_layers: usize,
@@ -2033,6 +2535,10 @@ pub fn register_transformer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGenerateConfig>()?;
     m.add_class::<PyGenerateBatchResult>()?;
     m.add_class::<PyTransformer4BitEngine>()?;
+    m.add_class::<PySampleConfig>()?;
+    m.add_class::<PyPrefillStats>()?;
+    m.add_class::<PyDecodeStepOutput>()?;
+    m.add_class::<PyDecodeSession>()?;
     m.add_function(wrap_pyfunction!(py_plan_transformer_memory, m)?)?;
     m.add_function(wrap_pyfunction!(py_kv_cache_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(py_quantize_q4_host, m)?)?;

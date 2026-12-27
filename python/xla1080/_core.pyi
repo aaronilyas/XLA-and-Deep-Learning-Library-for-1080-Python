@@ -1727,6 +1727,8 @@ class Transformer4BitConfig:
     lm_head_vocab_tile: int
     rope_theta: float
     rms_eps: float
+    inference_only: bool
+    skip_weight_init: bool
     def __init__(
         self,
         vocab_size: int,
@@ -1755,6 +1757,8 @@ class Transformer4BitConfig:
         max_host_ram_bytes: Optional[int] = None,
         no_rope_layer_interval: Optional[int] = None,
         lm_head_vocab_tile: int = 0,
+        inference_only: bool = False,
+        skip_weight_init: bool = False,
     ) -> None: ...
     @staticmethod
     def preset_100m(
@@ -1788,6 +1792,8 @@ class Transformer4BitConfig:
     def with_max_host_ram_bytes(self, max_bytes: Optional[int]) -> Transformer4BitConfig: ...
     def with_no_rope_layer_interval(self, interval: Optional[int]) -> Transformer4BitConfig: ...
     def with_lm_head_vocab_tile(self, tile_rows: int) -> Transformer4BitConfig: ...
+    def with_inference_only(self, enabled: bool) -> Transformer4BitConfig: ...
+    def with_skip_weight_init(self, enabled: bool) -> Transformer4BitConfig: ...
     def is_nope_layer(self, layer_idx: int) -> bool: ...
     def effective_lm_head_vocab_tile(self) -> Optional[int]: ...
     def validate(self) -> None: ...
@@ -1891,7 +1897,13 @@ class GenerateBatchResult:
 class Transformer4BitEngine:
     config: Transformer4BitConfig
     memory_stats: TransformerMemoryStats
+    is_inference_only: bool
     def __init__(self, ctx: DeviceContext, cfg: Transformer4BitConfig) -> None: ...
+    def region1_weights_bytes(self) -> int: ...
+    def export_raw_weights(self, stream: Optional[GpuStream] = None) -> bytes: ...
+    def import_raw_weights(
+        self, data: Union[bytes, bytearray, memoryview, Any], stream: Optional[GpuStream] = None
+    ) -> None: ...
     def effective_remat_policy(self) -> RematPolicy: ...
     def effective_lm_head_chunk_tokens(self) -> int: ...
     def vram_stats(self) -> TransformerVramStats: ...
@@ -2007,6 +2019,90 @@ class Transformer4BitEngine:
         seed: int = 42,
         max_kv_len: int = 0,
     ) -> GenerateBatchResult: ...
+
+class SampleConfig:
+    temperature: float
+    top_k: int
+    top_p: float
+    min_p: float
+    repetition_penalty: float
+    stop_token_ids: List[int]
+    seed: int
+    def __init__(
+        self,
+        temperature: float = 0.8,
+        top_k: int = 50,
+        top_p: float = 0.95,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        stop_token_ids: Optional[Sequence[int]] = None,
+        seed: int = 42,
+    ) -> None: ...
+    @classmethod
+    def greedy(cls) -> SampleConfig: ...
+    def validate(self) -> None: ...
+
+class PrefillStats:
+    prompt_tokens: int
+    reused_tokens: int
+    prefilled_tokens: int
+    kv_len: int
+    prefill_ms: float
+
+class DecodeStepOutput:
+    token_id: int
+    logprob: float
+    entropy: float
+    is_stop: bool
+    kv_len: int
+
+class DecodeSession:
+    max_kv_len: int
+    kv_len: int
+    kv_cache_bytes: int
+    pinned_prefix_len: int
+    cached_tokens: List[int]
+    has_last_logits: bool
+    def __init__(
+        self,
+        ctx: DeviceContext,
+        engine: Transformer4BitEngine,
+        max_kv_len: int,
+    ) -> None: ...
+    def set_pinned_prefix_len(self, length: int) -> None: ...
+    def reset(self) -> None: ...
+    def reset_seed(self, seed: int) -> None: ...
+    def truncate(self, new_len: int) -> None: ...
+    def prefill(
+        self,
+        engine: Transformer4BitEngine,
+        ctx: DeviceContext,
+        prompt_tokens: Sequence[int],
+        chunk_size: Optional[int] = None,
+    ) -> PrefillStats: ...
+    def compact_suffix(
+        self,
+        engine: Transformer4BitEngine,
+        ctx: DeviceContext,
+        new_tokens: Sequence[int],
+        chunk_size: Optional[int] = None,
+    ) -> PrefillStats: ...
+    def step(
+        self,
+        engine: Transformer4BitEngine,
+        ctx: DeviceContext,
+        sample_cfg: Optional[SampleConfig] = None,
+    ) -> DecodeStepOutput: ...
+    def generate_stream(
+        self,
+        engine: Transformer4BitEngine,
+        ctx: DeviceContext,
+        prompt_tokens: Sequence[int],
+        sample_cfg: Optional[SampleConfig] = None,
+        max_new_tokens: int = 256,
+        chunk_size: Optional[int] = None,
+        on_token: Optional[Callable[[DecodeStepOutput], Optional[bool]]] = None,
+    ) -> Tuple[PrefillStats, List[DecodeStepOutput]]: ...
 
 def quantize_q4_host(values: Any, group_size: int) -> bytes: ...
 def dequantize_q4_host(

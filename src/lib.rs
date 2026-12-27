@@ -132,6 +132,10 @@ const _: fn() = || {
     assert_send_sync::<transformer::PyGenerateConfig>();
     assert_send_sync::<transformer::PyGenerateBatchResult>();
     assert_send_sync::<transformer::PyTransformer4BitEngine>();
+    assert_send_sync::<transformer::PySampleConfig>();
+    assert_send_sync::<transformer::PyPrefillStats>();
+    assert_send_sync::<transformer::PyDecodeStepOutput>();
+    assert_send_sync::<transformer::PyDecodeSession>();
 };
 
 #[pymodule(gil_used = false)]
