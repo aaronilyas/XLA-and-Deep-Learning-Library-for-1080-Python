@@ -45,7 +45,7 @@ def test_smollm3_preset_and_cpu_plan() -> None:
     assert not cfg.is_nope_layer(0)
 
     plan = xla1080.plan_memory(cfg)
-    assert plan.total_vram_bytes < 5_800_000_000
+    assert plan.total_vram_bytes < 6_000_000_000
     assert xla1080.IGNORE_TARGET_ID == 0xFFFFFFFF
 
     cfg2 = xla1080.llama_config("smollm3-3b", batch_size=1, seq_len=1024)

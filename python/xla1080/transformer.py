@@ -148,7 +148,7 @@ LLAMA_PRESETS: Dict[str, Dict[str, Any]] = {
         "n_kv_heads": 4,
         "head_dim": 128,
         "d_ffn": 11008,
-        "q4_group_size": 128,
+        "q4_group_size": 32,
         "q4_embeddings": True,
         "tie_embeddings": True,
         "rope_theta": 5_000_000.0,
