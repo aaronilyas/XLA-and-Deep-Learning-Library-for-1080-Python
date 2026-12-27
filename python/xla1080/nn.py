@@ -2,23 +2,69 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Callable, List, Mapping, Optional, Sequence, Union, overload
+
+import numpy as np
 
 from xla1080._core import (
     AutogradConfig,
     CompiledGraph,
     DType,
+    DecoupleStrategy,
     DeviceContext,
     GemmEpilogue,
+    GpuStream,
+    NodeId,
     PlannedTrainingStep,
     TargetArch,
     TrainingPlanConfig,
+    quantize_q4_bytes,
 )
+from xla1080._parsing import SizeLike, parse_bytes
 from xla1080.graph import GraphContext, SymTensor
 
 
+def _resolve_decouple(decouple: Union[DecoupleStrategy, str]) -> DecoupleStrategy:
+    if isinstance(decouple, DecoupleStrategy):
+        return decouple
+    s = decouple.strip().lower().replace("-", "_")
+    if s in ("zero_bubble", "zero_bubble_bridged", "bridged"):
+        return DecoupleStrategy.ZeroBubbleBridged
+    if s == "standalone":
+        return DecoupleStrategy.Standalone
+    raise ValueError(f"unsupported decouple strategy {decouple!r}; expected 'zero_bubble' or 'standalone'")
+
+
+def load_state_dict(
+    step: PlannedTrainingStep,
+    state_dict: Mapping[str, Union[np.ndarray, bytes, bytearray, memoryview]],
+    stream: Optional[GpuStream] = None,
+) -> None:
+    """Upload named parameters into a `PlannedTrainingStep`, auto-quantizing `float32` arrays for `Q4Block` params."""
+    for name, value in state_dict.items():
+        buf = step.param_buffer(name)
+        dt = buf.dtype
+        if (
+            isinstance(value, np.ndarray)
+            and value.dtype == np.float32
+            and isinstance(dt, DType)
+            and dt.is_q4
+        ):
+            g = dt.group_size
+            assert g is not None
+            payload: Union[np.ndarray, bytes, bytearray, memoryview] = quantize_q4_bytes(
+                np.ascontiguousarray(value, dtype=np.float32), g
+            )
+        else:
+            payload = value
+        step.upload_parameter(name, payload, stream=stream)
+
+
 class Module:
-    """Base class for symbolic neural network modules."""
+    """Base class for symbolic neural network modules.
+
+    Supports both PyTorch-style `mod(x)` (automatically using `x.ctx`) and explicit `mod(ctx, x)`.
+    """
 
     def __init__(self, name: str = "") -> None:
         self.name = name
@@ -29,8 +75,20 @@ class Module:
     def forward(self, ctx: GraphContext, x: SymTensor) -> SymTensor:  # pragma: no cover
         raise NotImplementedError
 
-    def __call__(self, ctx: GraphContext, x: SymTensor) -> SymTensor:
-        return self.forward(ctx, x)
+    @overload
+    def __call__(self, x: SymTensor, /) -> SymTensor: ...
+
+    @overload
+    def __call__(self, ctx: GraphContext, x: SymTensor, /) -> SymTensor: ...
+
+    def __call__(self, first: Union[GraphContext, SymTensor], second: Optional[SymTensor] = None) -> SymTensor:
+        if second is None:
+            if not isinstance(first, SymTensor):
+                raise TypeError("Module(x) expects a SymTensor (or pass Module(ctx, x))")
+            return self.forward(first.ctx, first)
+        if not isinstance(first, GraphContext):
+            raise TypeError("Module(ctx, x) expects GraphContext as the first argument")
+        return self.forward(first, second)
 
     def compile(
         self,
@@ -41,29 +99,44 @@ class Module:
     ) -> CompiledGraph:
         gc = GraphContext()
         x = gc.input("x", input_shape, input_dtype)
-        y = self.forward(gc, x)
+        y = self(x)
         return y.compile(dev_ctx, arch=arch)
 
     def compile_training(
         self,
         dev_ctx: DeviceContext,
         input_shape: Sequence[int],
-        autograd_factory,
-        vram_budget_bytes: int = 256 * 1024 * 1024,
+        autograd_factory: Optional[Callable[[NodeId], AutogradConfig]] = None,
+        vram_budget_bytes: SizeLike = 256 * 1024 * 1024,
         arch: Optional[Union[TargetArch, str]] = None,
         num_activation_slots: int = 1,
         include_adamw_states: bool = False,
+        *,
+        mode: str = "qlora",
+        decouple: Union[DecoupleStrategy, str] = DecoupleStrategy.ZeroBubbleBridged,
+        vram_budget: Optional[SizeLike] = None,
     ) -> PlannedTrainingStep:
         gc = GraphContext()
         x = gc.input("x", input_shape, DType.F32)
-        y = self.forward(gc, x)
+        y = self(x)
         loss = y.sum(list(range(y.ndim)), keep_dims=False)
-        ag_cfg: AutogradConfig = autograd_factory(loss.node_id)
+        if autograd_factory is not None:
+            ag_cfg = autograd_factory(loss.node_id)
+        else:
+            m = mode.strip().lower().replace("-", "_")
+            dec = _resolve_decouple(decouple)
+            if m == "qlora":
+                ag_cfg = AutogradConfig.qlora(loss.node_id).with_decouple(dec)
+            elif m in ("ste", "pretrain", "q4_ste", "pretrain_q4_ste"):
+                ag_cfg = AutogradConfig.pretrain_q4_ste(loss.node_id).with_decouple(dec)
+            else:
+                raise ValueError(f"unsupported training mode {mode!r}; expected 'qlora' or 'ste'")
         g = gc.build([loss])
-        resolved_arch = arch if arch is not None else dev_ctx.default_arch()
+        resolved_arch = arch if arch is not None else dev_ctx.target_arch
+        budget = parse_bytes(vram_budget if vram_budget is not None else vram_budget_bytes)
         cfg = TrainingPlanConfig(
             autograd=ag_cfg,
-            vram_budget_bytes=vram_budget_bytes,
+            vram_budget_bytes=budget,
             arch=resolved_arch,
             num_activation_slots=num_activation_slots,
             include_adamw_states=include_adamw_states,

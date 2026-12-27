@@ -133,86 +133,77 @@ with TransformerTrainer.preset_100m(
 
 > **Note:** `tokens` and `targets` must be C-contiguous `np.uint32` arrays (1D or 2D `(B, N)`). Use `xla1080.transformer.as_contiguous_tokens(arr)` if you need an explicit conversion helper.
 
-### 1b. High-Capacity Optimizers, Q4 Tied Embeddings & Memory Planning
+### 1b. High-Capacity Optimizers, Presets, Q4 Tied Embeddings & Memory Planning
 
 ```python
 import numpy as np
-from xla1080 import (
-    DeviceContext,
-    OptimizerKind,
-    RematPolicy,
-    TargetArch,
-    Transformer4BitConfig,
-    TransformerTrainer,
-    host_mem_available_bytes,
-    plan_transformer_memory,
+import xla1080
+
+ctx = xla1080.DeviceContext(0)
+
+# Build a preset ("100m", "1b", "2.5b", "4b", "7b", "10b") with string shorthands
+cfg = xla1080.llama_config(
+    "100m",
+    batch_size=4,
+    seq_len=512,
+    optimizer="adamw_8bit_offload",  # or "adamw_8bit" / "adamw_4bit" / "adafactor" / "adamw_4bit_offload"
+    remat="full",                    # or "none" / "cheap" / "auto" (with vram_budget="6.5 GiB") / "every_k:2"
+    q4_embeddings=True,
+    tie_embeddings=True,
+    max_host_ram="auto",             # automatically reserves 1.5 GiB DDR4 headroom
+    ctx=ctx,
 )
 
-ctx = DeviceContext(0)
-arch = TargetArch.Sm61 if ctx.default_arch() == "sm_61" else TargetArch.Sm52
-free_vram, _ = ctx.mem_info()
-avail_ram = host_mem_available_bytes() or 0
+# Dry-run pure-CPU memory estimate + live VRAM/RAM headroom check before allocation
+plan = xla1080.plan_memory(cfg)
+print(plan.summary())
+plan.check_fits(ctx, vram_headroom="400 MiB", ram_headroom="1.5 GiB")
 
-# Plan VRAM + host DDR4 budget on CPU before allocating GPU memory
-cfg = (
-    Transformer4BitConfig.preset_100m_with_policy(4, 512, RematPolicy.full(), arch)
-    .with_streaming_optimizer(True)
-    .with_optimizer_kind(OptimizerKind.AdamW8BitCpuOffload)  # or AdamW8Bit / AdamW4Bit / Adafactor / AdamW4BitCpuOffload
-    .with_q4_embeddings(True)
-    .with_tie_embeddings(True)
-    .with_max_host_ram_bytes(max(0, avail_ram - 1536 * 1024 * 1024))
-)
-est = plan_transformer_memory(cfg)
-assert est.vram.total_vram_bytes + 400 * 1024 * 1024 <= free_vram
-
-with TransformerTrainer(ctx, cfg) as trainer:
-    mem = trainer.memory_stats
-    print(
-        f"VRAM={mem.vram.total_vram_bytes / 1024**2:.1f} MiB, "
-        f"HostOpt={mem.host_opt_bytes / 1024**2:.1f} MiB, "
-        f"HostStage={mem.host_staging_bytes / 1024**2:.1f} MiB"
-    )
+with xla1080.TransformerTrainer(ctx, cfg) as trainer:
     tokens = np.zeros((4, 512), dtype=np.uint32)
     targets = np.ones((4, 512), dtype=np.uint32)
-    loss = trainer.train_step(tokens, targets, lr=1e-3)
+    prof = trainer.train_step_profiled(tokens, targets, lr=1e-3)
+    print(prof.summary())
     # Checkpoint v2 saves canonical quantized states and supports VRAM <-> CPU-offload cross-placement resume
-    trainer.save_checkpoint("ckpt_v2_8bit.xla1080", last_loss=loss)
+    trainer.save_checkpoint("ckpt_v2_8bit.xla1080", last_loss=prof.loss)
+```
+
+Or in one line with `train_llama(...)`:
+
+```python
+with xla1080.train_llama("2.5b", batch_size=1, seq_len=512, optimizer="adamw_8bit", check_fits=True) as trainer:
+    loss = trainer.train_step(tokens, targets, lr=1e-3)
 ```
 
 ### 2. Symbolic Graphs & Composable Modules (`xla1080.nn` + `PlannedTrainingStep`)
 
 ```python
 import numpy as np
-from xla1080 import (
-    AutogradConfig,
-    DType,
-    DecoupleStrategy,
-    DeviceContext,
-    PlannedTrainingStep,
-    TrainingPlanConfig,
-    nn,
-    quantize_q4_bytes,
-)
+import xla1080
+from xla1080 import DeviceContext, load_state_dict, nn
 from xla1080.graph import GraphContext
 
 ctx = DeviceContext(0)
-gc = GraphContext()
-x = gc.input("x", [8, 32], DType.F32)
 lora = nn.LoRALinear(32, 32, rank=4, alpha=8.0, group_size=32, name="lora")
-loss = lora(gc, x).sum([0, 1])
-graph = gc.build([loss])
 
-plan_cfg = TrainingPlanConfig(
-    autograd=AutogradConfig.qlora(loss.node_id).with_decouple(DecoupleStrategy.ZeroBubbleBridged),
-    vram_budget_bytes=64 * 1024 * 1024,
-    arch=ctx.default_arch(),
+# Or compose freely inside `with GraphContext() as gc:` using PyTorch-style `mod(x)` and slicing:
+#   y = lora(x[:, :32]).relu() ** 2
+
+step = lora.compile_training(
+    ctx,
+    [8, 32],
+    mode="qlora",           # or "ste"
+    decouple="zero_bubble", # or "standalone"
+    vram_budget="64 MiB",
     num_activation_slots=2,
     include_adamw_states=True,
 )
-step = PlannedTrainingStep.compile(ctx, graph, plan_cfg)
-step.upload_parameter("lora.weight", quantize_q4_bytes(np.ones((32, 32), dtype=np.float32) * 0.1, 32))
-step.upload_parameter("lora.lora_a", np.zeros((4, 32), dtype=np.float32))
-step.upload_parameter("lora.lora_b", np.zeros((32, 4), dtype=np.float32))
+# Auto-quantizes float32 arrays to Q4Block when uploading into Q4 parameters
+load_state_dict(step, {
+    "lora.weight": np.ones((32, 32), dtype=np.float32) * 0.1,
+    "lora.lora_a": np.zeros((4, 32), dtype=np.float32),
+    "lora.lora_b": np.zeros((32, 4), dtype=np.float32),
+})
 
 x_buf = step.upload_input_to_slot(0, "x", np.ones((8, 32), dtype=np.float32))
 step.zero_weight_grads()
@@ -226,7 +217,7 @@ gpu_dws = [b.to_numpy() for b in dw_out]
 
 > **Note:** Outputs returned by `run_forward`, `run_backward_input`, and `run_backward_weight` reside in Region 3 (the shared transient scratchpad). Copy or consume a stage's output buffers before launching the next stage.
 
-### 3. Standalone PTX Kernels, `VramArena`, & Zero-Copy `PinnedBuffer`
+### 3. Standalone PTX Kernels, `VramArena`, `gpu_timer`, & Zero-Copy `PinnedBuffer`
 
 ```python
 import numpy as np
@@ -236,34 +227,32 @@ from xla1080 import (
     GemmQ4Config,
     GemmQ4Kernel,
     PinnedBuffer,
-    TargetArch,
     VramArena,
+    gpu_timer,
     quantize_q4_bytes,
 )
 
 ctx = DeviceContext(0)
-arch = TargetArch.Sm61 if ctx.default_arch() == "sm_61" else TargetArch.Sm52
 arena = VramArena(ctx, 16 * 1024 * 1024)
 
 # Zero-copy writable NumPy view over CUDA page-locked host memory
 pinned = PinnedBuffer(ctx, 64 * 4)
-host_view = np.asarray(pinned).view(np.float32)
+host_view = pinned.as_numpy(np.float32, shape=(64,))
 host_view[:] = np.linspace(-1.0, 1.0, 64, dtype=np.float32)
 
 # Quantized Q4 GEMV decode (M=1)
 m, n, k = 1, 256, 64
-kern = GemmQ4Kernel.compile(ctx, GemmQ4Config.baseline(32, True, EpilogueKind.NONE, arch))
+kern = GemmQ4Kernel.compile(ctx, GemmQ4Config.baseline(32, True, EpilogueKind.NONE, ctx.target_arch))
 a_d = arena.alloc_tensor([m, k], np.float32)
-tx = a_d.copy_from_pinned_async(pinned)
-tx.wait()
+a_d.copy_from_pinned_async(pinned).wait()
 
 b_q4 = quantize_q4_bytes(np.random.randn(n, k).astype(np.float32), 32)
-b_d = arena.alloc_bytes(len(b_q4))
-b_d.copy_from_bytes(b_q4)
+b_d = arena.from_numpy(np.frombuffer(b_q4, dtype=np.uint8))
 c_d = arena.alloc_tensor([m, n], np.float32)
 
-kern.launch(a_d, b_d, c_d, m, n, k)
-ctx.compute_stream().synchronize()
+with gpu_timer(ctx) as t:
+    kern.launch(a_d, b_d, c_d, m, n, k)
+print(f"GEMV time: {t.elapsed_ms:.4f} ms")
 out = c_d.to_numpy()
 ```
 
@@ -304,6 +293,6 @@ python benchmarks/bench_python_overhead.py
 ### Repository Layout
 
 - `src/` — PyO3 native extension (`xla1080._core`): `runtime.rs`, `buffers.rs`, `ir.rs`, `cpu_ref.rs`, `codegen.rs`, `kernels.rs`, `transformer.rs`, `interop.rs`, `error.rs`, `lib.rs`
-- `python/xla1080/` — thin Pythonic layer (`graph.py`, `nn.py`, `transformer.py`, `interop.py`, `__init__.py`, `_core.pyi`, `py.typed`)
-- `tests/` — Phase 1–6 pytest suite (`43` tests: runtime/DMA/DLPack, IR/autograd/remat, standalone kernels, 4-bit Transformer & GGUF/Safetensors/checkpoints, GIL release & `.pyi` stub coverage, and `test_phase6_high_capacity.py` covering `OptimizerKind`, quantized/Adafactor/Q4-embedding kernels, Checkpoint v2 cross-placement resume, memory planner, and free-threading safety)
+- `python/xla1080/` — thin Pythonic layer (`graph.py`, `nn.py`, `transformer.py`, `timer.py`, `interop.py`, `_parsing.py`, curated submodules `optim.py` / `kernels.py` / `io.py` / `ref.py`, `__init__.py`, `_core.pyi`, `py.typed`)
+- `tests/` — Phase 1–7 pytest suite (runtime/DMA/DLPack, IR/autograd/remat, standalone kernels, 4-bit Transformer & GGUF/Safetensors/checkpoints, GIL release & `.pyi` stub coverage, high-capacity optimizers & free-threading safety, and `test_phase7_ergonomics.py` covering presets, string shorthands, DSL sugar, `load_state_dict`, `gpu_timer`, and curated submodules)
 - `benchmarks/` — `bench_python_overhead.py`

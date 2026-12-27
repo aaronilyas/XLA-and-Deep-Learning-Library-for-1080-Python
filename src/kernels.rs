@@ -31,7 +31,7 @@ use crate::buffers::{
     alloc_numpy_array, BorrowedBytes, BorrowedMutBytes, BorrowedSlice, BufferDType, PyDeviceBuffer,
 };
 use crate::codegen::{
-    extract_target_arch, PyEpilogueKind, PyOccupancyInfo, PyTargetArch,
+    extract_target_arch, extract_target_arch_default, PyEpilogueKind, PyOccupancyInfo, PyTargetArch,
 };
 use crate::error::map_codegen_err;
 use crate::runtime::{PyDeviceContext, PyGpuStream, PyJitStats};
@@ -73,7 +73,7 @@ impl PyGemmF32Config {
         transpose_lhs=false,
         transpose_rhs=false,
         epilogue=None,
-        target=PyTargetArch::Sm61,
+        target=None,
         bm=128,
         bn=128,
         bk=16,
@@ -86,7 +86,7 @@ impl PyGemmF32Config {
         transpose_lhs: bool,
         transpose_rhs: bool,
         epilogue: Option<PyEpilogueKind>,
-        target: PyTargetArch,
+        target: Option<&Bound<'_, PyAny>>,
         bm: u32,
         bn: u32,
         bk: u32,
@@ -95,6 +95,7 @@ impl PyGemmF32Config {
         max_registers: Option<u32>,
     ) -> PyResult<Self> {
         let ep = epilogue.map_or(xla_codegen::EpilogueKind::None, |e| e.inner);
+        let target_arch = extract_target_arch_default(target, TargetArch::Sm61)?;
         let cfg = GemmF32Config {
             bm,
             bn,
@@ -104,7 +105,7 @@ impl PyGemmF32Config {
             transpose_lhs,
             transpose_rhs,
             epilogue: ep,
-            target: target.to_rust(),
+            target: target_arch,
             max_registers,
         };
         cfg.validate().map_err(map_codegen_err)?;
@@ -112,17 +113,18 @@ impl PyGemmF32Config {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (transpose_lhs=false, transpose_rhs=false, epilogue=None, target=PyTargetArch::Sm61))]
+    #[pyo3(signature = (transpose_lhs=false, transpose_rhs=false, epilogue=None, target=None))]
     pub fn baseline(
         transpose_lhs: bool,
         transpose_rhs: bool,
         epilogue: Option<PyEpilogueKind>,
-        target: PyTargetArch,
-    ) -> Self {
+        target: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
         let ep = epilogue.map_or(xla_codegen::EpilogueKind::None, |e| e.inner);
-        Self {
-            inner: GemmF32Config::baseline(transpose_lhs, transpose_rhs, ep, target.to_rust()),
-        }
+        let target_arch = extract_target_arch_default(target, TargetArch::Sm61)?;
+        Ok(Self {
+            inner: GemmF32Config::baseline(transpose_lhs, transpose_rhs, ep, target_arch),
+        })
     }
 
     #[getter]
@@ -346,7 +348,7 @@ impl PyGemmQ4Config {
         group_size=32,
         transpose_rhs=true,
         epilogue=None,
-        target=PyTargetArch::Sm61,
+        target=None,
         transpose_lhs=false,
         bm=128,
         bn=128,
@@ -360,7 +362,7 @@ impl PyGemmQ4Config {
         group_size: u32,
         transpose_rhs: bool,
         epilogue: Option<PyEpilogueKind>,
-        target: PyTargetArch,
+        target: Option<&Bound<'_, PyAny>>,
         transpose_lhs: bool,
         bm: u32,
         bn: u32,
@@ -370,6 +372,7 @@ impl PyGemmQ4Config {
         max_registers: Option<u32>,
     ) -> PyResult<Self> {
         let ep = epilogue.map_or(xla_codegen::EpilogueKind::None, |e| e.inner);
+        let target_arch = extract_target_arch_default(target, TargetArch::Sm61)?;
         let cfg = GemmQ4Config {
             bm,
             bn,
@@ -380,7 +383,7 @@ impl PyGemmQ4Config {
             transpose_lhs,
             transpose_rhs,
             epilogue: ep,
-            target: target.to_rust(),
+            target: target_arch,
             max_registers,
         };
         cfg.validate().map_err(map_codegen_err)?;
@@ -388,17 +391,18 @@ impl PyGemmQ4Config {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (group_size=32, transpose_rhs=true, epilogue=None, target=PyTargetArch::Sm61))]
+    #[pyo3(signature = (group_size=32, transpose_rhs=true, epilogue=None, target=None))]
     pub fn baseline(
         group_size: u32,
         transpose_rhs: bool,
         epilogue: Option<PyEpilogueKind>,
-        target: PyTargetArch,
-    ) -> Self {
+        target: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
         let ep = epilogue.map_or(xla_codegen::EpilogueKind::None, |e| e.inner);
-        Self {
-            inner: GemmQ4Config::baseline(group_size, transpose_rhs, ep, target.to_rust()),
-        }
+        let target_arch = extract_target_arch_default(target, TargetArch::Sm61)?;
+        Ok(Self {
+            inner: GemmQ4Config::baseline(group_size, transpose_rhs, ep, target_arch),
+        })
     }
 
     #[getter]
@@ -601,21 +605,22 @@ impl PyFlashAttnConfig {
         causal=true,
         apply_rope=true,
         layout=PyFlashAttnLayout::Bnhd,
-        arch=PyTargetArch::Sm61
+        arch=None
     ))]
     pub fn new(
         head_dim: u32,
         causal: bool,
         apply_rope: bool,
         layout: PyFlashAttnLayout,
-        arch: PyTargetArch,
+        arch: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let target_arch = extract_target_arch_default(arch, TargetArch::Sm61)?;
         let cfg = FlashAttnConfig {
             head_dim,
             causal,
             apply_rope,
             layout: layout.to_rust(),
-            arch: arch.to_rust(),
+            arch: target_arch,
         };
         cfg.validate().map_err(map_codegen_err)?;
         Ok(Self { inner: cfg })
@@ -1329,11 +1334,12 @@ pub struct PyAdamWQ4Config {
 #[pymethods]
 impl PyAdamWQ4Config {
     #[new]
-    #[pyo3(signature = (group_size=32, arch=PyTargetArch::Sm61))]
-    pub fn new(group_size: usize, arch: PyTargetArch) -> PyResult<Self> {
+    #[pyo3(signature = (group_size=32, arch=None))]
+    pub fn new(group_size: usize, arch: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let target_arch = extract_target_arch_default(arch, TargetArch::Sm61)?;
         let cfg = AdamWQ4Config {
             group_size,
-            arch: arch.to_rust(),
+            arch: target_arch,
         };
         cfg.validate().map_err(map_codegen_err)?;
         Ok(Self { inner: cfg })

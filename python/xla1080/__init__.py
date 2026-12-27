@@ -1,6 +1,6 @@
 """Thin Pythonic wrapper over the native `xla1080._core` extension."""
 
-from xla1080 import _core, graph, interop, nn, transformer
+from xla1080 import _core, graph, interop, io, kernels, nn, optim, ref, timer, transformer
 from xla1080._core import (
     CHECKPOINT_VERSION,
     CHECKPOINT_VERSION_V1,
@@ -174,7 +174,17 @@ from xla1080._core import (
     validate_q4_bytes,
     verify_checkpoint_file,
 )
-from xla1080.transformer import TransformerTrainer
+from xla1080._parsing import parse_bytes
+from xla1080.nn import load_state_dict
+from xla1080.timer import GpuTimer, gpu_timer
+from xla1080.transformer import (
+    LLAMA_PRESETS,
+    MemoryPlan,
+    TransformerTrainer,
+    llama_config,
+    plan_memory,
+    train_llama,
+)
 
 __version__ = "0.1.0"
 
@@ -185,6 +195,20 @@ __all__ = [
     "nn",
     "transformer",
     "interop",
+    "optim",
+    "kernels",
+    "io",
+    "ref",
+    "timer",
+    "GpuTimer",
+    "gpu_timer",
+    "parse_bytes",
+    "load_state_dict",
+    "LLAMA_PRESETS",
+    "MemoryPlan",
+    "plan_memory",
+    "llama_config",
+    "train_llama",
     "TransformerTrainer",
     "DEFAULT_ALIGN",
     "MIN_BUCKET_BYTES",

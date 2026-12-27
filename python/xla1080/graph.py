@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar, Token
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from xla1080._core import (
@@ -17,9 +18,20 @@ from xla1080._core import (
     TargetArch,
     TrainingPlanConfig,
 )
+from xla1080._parsing import SizeLike, parse_bytes
 
 ScalarOrTensor = Union["SymTensor", float, int]
 DTypeLike = Union[DType, str]
+IndexItem = Union[int, slice, "ellipsis"]
+
+_CURRENT_GRAPH: ContextVar[Optional["GraphContext"]] = ContextVar(
+    "xla1080_current_graph", default=None
+)
+
+
+def current_graph() -> Optional["GraphContext"]:
+    """Return the active `GraphContext` inside a `with GraphContext() as gc:` block, if any."""
+    return _CURRENT_GRAPH.get()
 
 
 def _resolve_dtype(dtype: Optional[DTypeLike]) -> DType:
@@ -39,6 +51,20 @@ def _resolve_dtype(dtype: Optional[DTypeLike]) -> DType:
     raise ValueError(f"Unsupported DType: {dtype!r}")
 
 
+def _resolve_axes(
+    ndim: int,
+    axes: Optional[Union[int, Sequence[int]]],
+    dim: Optional[Union[int, Sequence[int]]],
+) -> List[int]:
+    if axes is not None and dim is not None:
+        raise ValueError("specify only one of `axes` or `dim`")
+    raw = dim if dim is not None else axes
+    if raw is None:
+        return list(range(ndim))
+    seq = [raw] if isinstance(raw, int) else list(raw)
+    return [a if a >= 0 else ndim + a for a in seq]
+
+
 class GraphContext:
     """Mutable tracing context backed by `xla1080._core.GraphBuilder`."""
 
@@ -46,6 +72,16 @@ class GraphContext:
         self._builder = GraphBuilder()
         self._inputs: Dict[str, SymTensor] = {}
         self._params: Dict[str, SymTensor] = {}
+        self._tokens: List[Token[Optional["GraphContext"]]] = []
+
+    def __enter__(self) -> "GraphContext":
+        self._tokens.append(_CURRENT_GRAPH.set(self))
+        return self
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb) -> bool:
+        if self._tokens:
+            _CURRENT_GRAPH.reset(self._tokens.pop())
+        return False
 
     def input(self, name: str, shape: Sequence[int], dtype: Optional[DTypeLike] = None) -> "SymTensor":
         nid = self._builder.input(name, list(shape), _resolve_dtype(dtype))
@@ -122,6 +158,11 @@ class SymTensor:
     def ndim(self) -> int:
         return len(self.shape)
 
+    @property
+    def T(self) -> "SymTensor":
+        """Transpose the last two dimensions (PyTorch-style shorthand)."""
+        return self.transpose(-2, -1)
+
     def _bin(self, other: ScalarOrTensor, op_name: str) -> "SymTensor":
         rhs = self.ctx._coerce(other)
         nid = getattr(self.ctx._builder, op_name)(self.node_id, rhs.node_id)
@@ -156,6 +197,75 @@ class SymTensor:
 
     def __matmul__(self, other: "SymTensor") -> "SymTensor":
         return self.gemm(other)
+
+    def __pow__(self, exponent: Union[int, float]) -> "SymTensor":
+        if isinstance(exponent, bool) or not isinstance(exponent, (int, float)):
+            return NotImplemented
+        p = float(exponent)
+        if p == 0.0:
+            return self.ctx.full(1.0, self.shape)
+        if p == 1.0:
+            return self
+        if p == 2.0:
+            return self * self
+        if p == 3.0:
+            return (self * self) * self
+        if p == -1.0:
+            return self.recip()
+        if p == 0.5:
+            return self.sqrt()
+        if p == -0.5:
+            return self.rsqrt()
+        return (self.log() * p).exp()
+
+    def __getitem__(self, key: Union[IndexItem, Tuple[IndexItem, ...]]) -> "SymTensor":
+        """Pythonic slicing (`x[:, :128]`, `x[0, 4:8]`, `x[..., :32]`) lowered to `slice` + `reshape`."""
+        items: Tuple[IndexItem, ...] = key if isinstance(key, tuple) else (key,)
+        sh = self.shape
+        rank = len(sh)
+
+        # Expand at most one Ellipsis
+        n_ellipsis = sum(1 for item in items if item is Ellipsis)
+        if n_ellipsis > 1:
+            raise IndexError("an index can only have a single ellipsis ('...')")
+        if n_ellipsis == 1:
+            idx = items.index(Ellipsis)
+            explicit = len(items) - 1
+            if explicit > rank:
+                raise IndexError(f"too many indices for tensor of rank {rank}")
+            fill = (slice(None),) * (rank - explicit)
+            items = items[:idx] + fill + items[idx + 1 :]
+        elif len(items) < rank:
+            items = items + (slice(None),) * (rank - len(items))
+        elif len(items) > rank:
+            raise IndexError(f"too many indices for tensor of rank {rank}")
+
+        ranges: List[Tuple[int, int]] = []
+        squeeze_axes: List[int] = []
+        for axis, (item, dim_len) in enumerate(zip(items, sh)):
+            if isinstance(item, int) and not isinstance(item, bool):
+                idx_val = item if item >= 0 else dim_len + item
+                if idx_val < 0 or idx_val >= dim_len:
+                    raise IndexError(f"index {item} out of bounds for axis {axis} with size {dim_len}")
+                ranges.append((idx_val, idx_val + 1))
+                squeeze_axes.append(axis)
+            elif isinstance(item, slice):
+                if item.step not in (None, 1):
+                    raise ValueError(f"strided slice step={item.step} is not supported in xla-ir")
+                start, stop, _ = item.indices(dim_len)
+                if stop <= start:
+                    raise ValueError(f"empty slice [{start}:{stop}] on axis {axis} is not supported")
+                ranges.append((start, stop))
+            else:
+                raise TypeError(f"unsupported index type: {type(item).__name__}")
+
+        out = self.slice(ranges)
+        if squeeze_axes:
+            new_shape = [d for i, d in enumerate(out.shape) if i not in squeeze_axes]
+            if not new_shape:
+                new_shape = [1]
+            out = out.reshape(new_shape)
+        return out
 
     def gemm(
         self,
@@ -193,21 +303,45 @@ class SymTensor:
     def pad(self, padding: Sequence[Tuple[int, int]], value: float = 0.0) -> "SymTensor":
         return SymTensor(self.ctx, self.ctx._builder.pad(self.node_id, list(padding), float(value)))
 
-    def sum(self, axes: Union[int, Sequence[int]], keep_dims: bool = False) -> "SymTensor":
-        ax = [axes] if isinstance(axes, int) else [a if a >= 0 else self.ndim + a for a in axes]
-        return SymTensor(self.ctx, self.ctx._builder.sum(self.node_id, ax, keep_dims))
+    def sum(
+        self,
+        axes: Optional[Union[int, Sequence[int]]] = None,
+        keep_dims: bool = False,
+        *,
+        dim: Optional[Union[int, Sequence[int]]] = None,
+        keepdim: Optional[bool] = None,
+    ) -> "SymTensor":
+        ax = _resolve_axes(self.ndim, axes, dim)
+        kd = keep_dims if keepdim is None else keepdim
+        return SymTensor(self.ctx, self.ctx._builder.sum(self.node_id, ax, kd))
 
-    def mean(self, axes: Union[int, Sequence[int]], keep_dims: bool = False) -> "SymTensor":
-        ax = [axes] if isinstance(axes, int) else [a if a >= 0 else self.ndim + a for a in axes]
+    def mean(
+        self,
+        axes: Optional[Union[int, Sequence[int]]] = None,
+        keep_dims: bool = False,
+        *,
+        dim: Optional[Union[int, Sequence[int]]] = None,
+        keepdim: Optional[bool] = None,
+    ) -> "SymTensor":
+        ax = _resolve_axes(self.ndim, axes, dim)
+        kd = keep_dims if keepdim is None else keepdim
         count = 1
         sh = self.shape
         for a in ax:
             count *= sh[a]
-        return self.sum(ax, keep_dims=keep_dims) * (1.0 / float(count))
+        return self.sum(ax, keep_dims=kd) * (1.0 / float(count))
 
-    def max_reduce(self, axes: Union[int, Sequence[int]], keep_dims: bool = False) -> "SymTensor":
-        ax = [axes] if isinstance(axes, int) else [a if a >= 0 else self.ndim + a for a in axes]
-        return SymTensor(self.ctx, self.ctx._builder.max_reduce(self.node_id, ax, keep_dims))
+    def max_reduce(
+        self,
+        axes: Optional[Union[int, Sequence[int]]] = None,
+        keep_dims: bool = False,
+        *,
+        dim: Optional[Union[int, Sequence[int]]] = None,
+        keepdim: Optional[bool] = None,
+    ) -> "SymTensor":
+        ax = _resolve_axes(self.ndim, axes, dim)
+        kd = keep_dims if keepdim is None else keepdim
+        return SymTensor(self.ctx, self.ctx._builder.max_reduce(self.node_id, ax, kd))
 
     def max(self, other: ScalarOrTensor) -> "SymTensor":
         return self._bin(other, "max")
@@ -224,8 +358,14 @@ class SymTensor:
     def rsqrt(self) -> "SymTensor":
         return SymTensor(self.ctx, self.ctx._builder.rsqrt(self.node_id))
 
+    def sqrt(self) -> "SymTensor":
+        return self.rsqrt().recip()
+
     def recip(self) -> "SymTensor":
         return SymTensor(self.ctx, self.ctx._builder.recip(self.node_id))
+
+    def relu(self) -> "SymTensor":
+        return self.max(0.0)
 
     def cast(self, dtype: DTypeLike) -> "SymTensor":
         return SymTensor(self.ctx, self.ctx._builder.cast(self.node_id, _resolve_dtype(dtype)))
@@ -239,6 +379,10 @@ class SymTensor:
     def silu(self) -> "SymTensor":
         return self * self.sigmoid()
 
+    def gelu(self) -> "SymTensor":
+        """QuickGELU (`x * sigmoid(1.702 * x)`) lowered into fusible elementwise IR ops."""
+        return self * (self * 1.702).sigmoid()
+
     def rmsnorm(self, weight: Optional["SymTensor"] = None, eps: float = 1e-5) -> "SymTensor":
         axis = self.ndim - 1
         d = self.shape[axis]
@@ -250,22 +394,31 @@ class SymTensor:
             normed = normed * weight
         return normed
 
-    def softmax(self, axis: int = -1) -> "SymTensor":
-        ax = axis if axis >= 0 else self.ndim + axis
+    def softmax(self, axis: int = -1, *, dim: Optional[int] = None) -> "SymTensor":
+        raw_ax = axis if dim is None else dim
+        ax = raw_ax if raw_ax >= 0 else self.ndim + raw_ax
         m = self.max_reduce([ax], keep_dims=True)
         exps = (self - m).exp()
         denom = exps.sum([ax], keep_dims=True)
         return exps / denom
 
-    def log_softmax(self, axis: int = -1) -> "SymTensor":
-        ax = axis if axis >= 0 else self.ndim + axis
+    def log_softmax(self, axis: int = -1, *, dim: Optional[int] = None) -> "SymTensor":
+        raw_ax = axis if dim is None else dim
+        ax = raw_ax if raw_ax >= 0 else self.ndim + raw_ax
         m = self.max_reduce([ax], keep_dims=True)
         shifted = self - m
         lse = shifted.exp().sum([ax], keep_dims=True).log()
         return shifted - lse
 
-    def cross_entropy(self, target_one_hot: "SymTensor", axis: int = -1) -> "SymTensor":
-        ax = axis if axis >= 0 else self.ndim + axis
+    def cross_entropy(
+        self,
+        target_one_hot: "SymTensor",
+        axis: int = -1,
+        *,
+        dim: Optional[int] = None,
+    ) -> "SymTensor":
+        raw_ax = axis if dim is None else dim
+        ax = raw_ax if raw_ax >= 0 else self.ndim + raw_ax
         log_probs = self.log_softmax(axis=ax)
         return -(target_one_hot * log_probs).sum([ax], keep_dims=False)
 
@@ -281,7 +434,7 @@ class SymTensor:
         self,
         ctx: DeviceContext,
         autograd: AutogradConfig,
-        vram_budget_bytes: int = 256 * 1024 * 1024,
+        vram_budget_bytes: SizeLike = 256 * 1024 * 1024,
         arch: Optional[Union[TargetArch, str]] = None,
         num_activation_slots: int = 1,
         extra_optimizer_bytes: int = 0,
@@ -289,10 +442,10 @@ class SymTensor:
         remat_cheap_threshold_bytes_per_flop: Optional[float] = None,
     ) -> PlannedTrainingStep:
         g = self.ctx.build([self])
-        resolved_arch = arch if arch is not None else ctx.default_arch()
+        resolved_arch = arch if arch is not None else ctx.target_arch
         cfg = TrainingPlanConfig(
             autograd=autograd,
-            vram_budget_bytes=vram_budget_bytes,
+            vram_budget_bytes=parse_bytes(vram_budget_bytes),
             arch=resolved_arch,
             num_activation_slots=num_activation_slots,
             extra_optimizer_bytes=extra_optimizer_bytes,

@@ -13,7 +13,9 @@ use xla_ir::DType;
 use xla_runtime::{DeviceContext, StreamKind};
 
 use crate::buffers::{alloc_numpy_array, BorrowedBytes, BorrowedMutBytes, BorrowedSlice};
-use crate::codegen::{extract_target_arch, PyOccupancyInfo, PyTargetArch};
+use crate::codegen::{
+    extract_target_arch, extract_target_arch_default, PyOccupancyInfo, PyTargetArch,
+};
 use crate::error::{map_codegen_err, map_lock_err};
 use crate::interop::{
     extract_pathbuf, PyCheckpointHeader, PyCheckpointMode, PyGgufExportOptions, PyGgufFileInfo,
@@ -116,7 +118,7 @@ impl PyTransformer4BitConfig {
         f16_residual=true,
         lm_head_chunk_tokens=2048,
         num_slots=1,
-        arch=PyTargetArch::Sm61,
+        arch=None,
         optimizer_kind=PyOptimizerKind::AdamWFp32,
         q4_embeddings=false,
         tie_embeddings=false,
@@ -143,12 +145,13 @@ impl PyTransformer4BitConfig {
         f16_residual: bool,
         lm_head_chunk_tokens: usize,
         num_slots: usize,
-        arch: PyTargetArch,
+        arch: Option<&Bound<'_, PyAny>>,
         optimizer_kind: PyOptimizerKind,
         q4_embeddings: bool,
         tie_embeddings: bool,
         max_host_ram_bytes: Option<usize>,
     ) -> PyResult<Self> {
+        let target_arch = extract_target_arch_default(arch, xla_codegen::TargetArch::Sm61)?;
         let cfg = Transformer4BitConfig {
             vocab_size,
             n_layers,
@@ -173,46 +176,48 @@ impl PyTransformer4BitConfig {
             max_host_ram_bytes,
             lm_head_chunk_tokens,
             num_slots,
-            arch: arch.to_rust(),
+            arch: target_arch,
         };
         cfg.validate().map_err(map_codegen_err)?;
         Ok(Self { inner: cfg })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (batch_size, seq_len, checkpoint_layers=false, arch=PyTargetArch::Sm61))]
+    #[pyo3(signature = (batch_size, seq_len, checkpoint_layers=false, arch=None))]
     pub fn preset_100m(
         batch_size: usize,
         seq_len: usize,
         checkpoint_layers: bool,
-        arch: PyTargetArch,
-    ) -> Self {
-        Self {
+        arch: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let target_arch = extract_target_arch_default(arch, xla_codegen::TargetArch::Sm61)?;
+        Ok(Self {
             inner: Transformer4BitConfig::preset_100m(
                 batch_size,
                 seq_len,
                 checkpoint_layers,
-                arch.to_rust(),
+                target_arch,
             ),
-        }
+        })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (batch_size, seq_len, policy, arch=PyTargetArch::Sm61))]
+    #[pyo3(signature = (batch_size, seq_len, policy, arch=None))]
     pub fn preset_100m_with_policy(
         batch_size: usize,
         seq_len: usize,
         policy: PyRematPolicy,
-        arch: PyTargetArch,
-    ) -> Self {
-        Self {
+        arch: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let target_arch = extract_target_arch_default(arch, xla_codegen::TargetArch::Sm61)?;
+        Ok(Self {
             inner: Transformer4BitConfig::preset_100m_with_policy(
                 batch_size,
                 seq_len,
                 policy.inner,
-                arch.to_rust(),
+                target_arch,
             ),
-        }
+        })
     }
 
     pub fn with_streaming_optimizer(&self, enabled: bool) -> Self {
@@ -245,10 +250,10 @@ impl PyTransformer4BitConfig {
         Self { inner }
     }
 
-    pub fn with_arch(&self, arch: PyTargetArch) -> Self {
+    pub fn with_arch(&self, arch: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut inner = self.inner;
-        inner.arch = arch.to_rust();
-        Self { inner }
+        inner.arch = extract_target_arch_default(Some(arch), xla_codegen::TargetArch::Sm61)?;
+        Ok(Self { inner })
     }
 
     pub fn with_optimizer_kind(&self, kind: PyOptimizerKind) -> Self {
@@ -401,6 +406,28 @@ impl From<TransformerVramStats> for PyTransformerVramStats {
 
 #[pymethods]
 impl PyTransformerVramStats {
+    #[getter]
+    pub fn total_vram_mib(&self) -> f64 {
+        self.total_vram_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn summary(&self) -> String {
+        let mib = 1024.0 * 1024.0;
+        format!(
+            "VRAM={:.2} MiB (weights={:.1}, grad={:.1}, opt={:.1}, saved={:.1}, tmp={:.1} MiB)",
+            self.total_vram_bytes as f64 / mib,
+            self.region1_weights_bytes as f64 / mib,
+            self.region1_grad_bytes as f64 / mib,
+            self.region1_opt_bytes as f64 / mib,
+            self.region2_saved_bytes as f64 / mib,
+            self.region3_transient_bytes as f64 / mib,
+        )
+    }
+
+    pub fn __str__(&self) -> String {
+        self.summary()
+    }
+
     pub fn __repr__(&self) -> String {
         format!(
             "TransformerVramStats(total={:.2} MiB, r1_w={}, r1_g={}, r1_opt={}, r2_saved={}, r3_tmp={})",
@@ -440,6 +467,44 @@ impl From<TransformerMemoryStats> for PyTransformerMemoryStats {
 
 #[pymethods]
 impl PyTransformerMemoryStats {
+    #[getter]
+    pub fn total_vram_mib(&self) -> f64 {
+        self.vram.total_vram_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    #[getter]
+    pub fn host_opt_mib(&self) -> f64 {
+        self.host_opt_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    #[getter]
+    pub fn host_staging_mib(&self) -> f64 {
+        self.host_staging_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    #[getter]
+    pub fn total_host_mib(&self) -> f64 {
+        self.total_host_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn summary(&self) -> String {
+        if self.total_host_bytes == 0 {
+            self.vram.summary()
+        } else {
+            format!(
+                "{} | Host={:.2} MiB (opt={:.1}, stage={:.1} MiB)",
+                self.vram.summary(),
+                self.total_host_mib(),
+                self.host_opt_mib(),
+                self.host_staging_mib(),
+            )
+        }
+    }
+
+    pub fn __str__(&self) -> String {
+        self.summary()
+    }
+
     pub fn __repr__(&self) -> String {
         format!(
             "TransformerMemoryStats(vram={:.2} MiB, host_opt={:.2} MiB, host_staging={:.2} MiB, total_host={:.2} MiB)",
@@ -499,6 +564,33 @@ impl From<StepProfile> for PyStepProfile {
             norms_swiglu_ms: p.norms_swiglu_ms,
             optimizer_ms: p.optimizer_ms,
         }
+    }
+}
+
+#[pymethods]
+impl PyStepProfile {
+    pub fn summary(&self) -> String {
+        format!(
+            "loss={:.4}, total={:.2} ms (fwd_gemm={:.1}, fwd_attn={:.1}, lm_ce={:.1}, bwd_attn={:.1}, bwd_dx={:.1}, bwd_dw={:.1}, norms_swi={:.1}, opt={:.1})",
+            self.loss,
+            self.total_ms,
+            self.fwd_gemm_ms,
+            self.fwd_attn_ms,
+            self.lm_head_ce_ms,
+            self.bwd_attn_ms,
+            self.bwd_dx_ms,
+            self.bwd_dw_ms,
+            self.norms_swiglu_ms,
+            self.optimizer_ms,
+        )
+    }
+
+    pub fn __str__(&self) -> String {
+        self.summary()
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!("StepProfile({})", self.summary())
     }
 }
 

@@ -73,6 +73,7 @@ class TimingEvent:
 class DeviceContext:
     props: DeviceProps
     ordinal: int
+    target_arch: TargetArch
     def __init__(self, ordinal: int = 0) -> None: ...
     def bind_to_thread(self) -> None: ...
     def stream(self, kind: StreamKind) -> GpuStream: ...
@@ -141,6 +142,9 @@ class VramArena:
     def alloc_tensor(
         self, shape: Sequence[int], dtype: Optional[DTypeLike] = None, align: int = ...
     ) -> DeviceBuffer: ...
+    def from_numpy(
+        self, array: Any, stream: Optional[GpuStream] = None, align: int = ...
+    ) -> DeviceBuffer: ...
     def alloc_from_numpy(
         self, array: Any, stream: Optional[GpuStream] = None, align: int = ...
     ) -> DeviceBuffer: ...
@@ -193,6 +197,9 @@ class PinnedBuffer:
     def view(
         self, dtype: Optional[DTypeLike] = None, shape: Optional[Sequence[int]] = None
     ) -> np.ndarray[Any, Any]: ...
+    def as_numpy(
+        self, dtype: Optional[DTypeLike] = None, shape: Optional[Sequence[int]] = None
+    ) -> np.ndarray[Any, Any]: ...
     def copy_from_bytes(self, data: Any) -> None: ...
     def copy_from_numpy(self, array: Any) -> None: ...
     def to_bytes(self) -> bytes: ...
@@ -212,6 +219,9 @@ class PooledPinnedBuffer:
     def data_ptr(self) -> int: ...
     def set_len(self, new_len: int) -> None: ...
     def view(
+        self, dtype: Optional[DTypeLike] = None, shape: Optional[Sequence[int]] = None
+    ) -> np.ndarray[Any, Any]: ...
+    def as_numpy(
         self, dtype: Optional[DTypeLike] = None, shape: Optional[Sequence[int]] = None
     ) -> np.ndarray[Any, Any]: ...
     def copy_from_bytes(self, data: Any) -> None: ...
@@ -235,6 +245,7 @@ class JitStats:
     smem_bytes: Optional[int]
     cmem0_bytes: Optional[int]
     raw_log: str
+    def summary(self) -> str: ...
 
 class PtxModule:
     jit_stats: JitStats
@@ -798,7 +809,7 @@ class GemmF32Config:
         transpose_lhs: bool = False,
         transpose_rhs: bool = False,
         epilogue: Optional[EpilogueKind] = None,
-        target: TargetArch = ...,
+        target: Optional[Union[TargetArch, str]] = None,
         bm: int = 128,
         bn: int = 128,
         bk: int = 16,
@@ -811,7 +822,7 @@ class GemmF32Config:
         transpose_lhs: bool = False,
         transpose_rhs: bool = False,
         epilogue: Optional[EpilogueKind] = None,
-        target: TargetArch = ...,
+        target: Optional[Union[TargetArch, str]] = None,
     ) -> GemmF32Config: ...
 
 class GemmF32Kernel:
@@ -858,7 +869,7 @@ class GemmQ4Config:
         group_size: int = 32,
         transpose_rhs: bool = True,
         epilogue: Optional[EpilogueKind] = None,
-        target: TargetArch = ...,
+        target: Optional[Union[TargetArch, str]] = None,
         transpose_lhs: bool = False,
         bm: int = 128,
         bn: int = 128,
@@ -872,7 +883,7 @@ class GemmQ4Config:
         group_size: int = 32,
         transpose_rhs: bool = True,
         epilogue: Optional[EpilogueKind] = None,
-        target: TargetArch = ...,
+        target: Optional[Union[TargetArch, str]] = None,
     ) -> GemmQ4Config: ...
 
 class GemmQ4Kernel:
@@ -919,7 +930,7 @@ class FlashAttnConfig:
         causal: bool = True,
         apply_rope: bool = True,
         layout: FlashAttnLayout = ...,
-        arch: TargetArch = ...,
+        arch: Optional[Union[TargetArch, str]] = None,
     ) -> None: ...
 
 class FlashAttnQkvStrides:
@@ -1078,7 +1089,7 @@ class AdamWF32Kernel:
 class AdamWQ4Config:
     group_size: int
     kernel_name: str
-    def __init__(self, group_size: int = 32, arch: TargetArch = ...) -> None: ...
+    def __init__(self, group_size: int = 32, arch: Optional[Union[TargetArch, str]] = None) -> None: ...
 
 class AdamWQ4StochasticKernel:
     config: AdamWQ4Config
@@ -1714,7 +1725,7 @@ class Transformer4BitConfig:
         f16_residual: bool = True,
         lm_head_chunk_tokens: int = 2048,
         num_slots: int = 1,
-        arch: TargetArch = ...,
+        arch: Optional[Union[TargetArch, str]] = None,
         optimizer_kind: OptimizerKind = ...,
         q4_embeddings: bool = False,
         tie_embeddings: bool = False,
@@ -1725,21 +1736,21 @@ class Transformer4BitConfig:
         batch_size: int,
         seq_len: int,
         checkpoint_layers: bool = False,
-        arch: TargetArch = ...,
+        arch: Optional[Union[TargetArch, str]] = None,
     ) -> Transformer4BitConfig: ...
     @staticmethod
     def preset_100m_with_policy(
         batch_size: int,
         seq_len: int,
         policy: RematPolicy,
-        arch: TargetArch = ...,
+        arch: Optional[Union[TargetArch, str]] = None,
     ) -> Transformer4BitConfig: ...
     def with_streaming_optimizer(self, enabled: bool) -> Transformer4BitConfig: ...
     def with_f16_gate_up(self, enabled: bool) -> Transformer4BitConfig: ...
     def with_f16_residual(self, enabled: bool) -> Transformer4BitConfig: ...
     def with_remat_policy(self, policy: RematPolicy) -> Transformer4BitConfig: ...
     def with_lm_head_chunk_tokens(self, chunk_tokens: int) -> Transformer4BitConfig: ...
-    def with_arch(self, arch: TargetArch) -> Transformer4BitConfig: ...
+    def with_arch(self, arch: Union[TargetArch, str]) -> Transformer4BitConfig: ...
     def with_optimizer_kind(self, kind: OptimizerKind) -> Transformer4BitConfig: ...
     def with_q4_embeddings(self, enabled: bool) -> Transformer4BitConfig: ...
     def with_tie_embeddings(self, enabled: bool) -> Transformer4BitConfig: ...
@@ -1758,12 +1769,19 @@ class TransformerVramStats:
     region2_saved_bytes: int
     region3_transient_bytes: int
     total_vram_bytes: int
+    total_vram_mib: float
+    def summary(self) -> str: ...
 
 class TransformerMemoryStats:
     vram: TransformerVramStats
     host_opt_bytes: int
     host_staging_bytes: int
     total_host_bytes: int
+    total_vram_mib: float
+    host_opt_mib: float
+    host_staging_mib: float
+    total_host_mib: float
+    def summary(self) -> str: ...
 
 def plan_transformer_memory(cfg: Transformer4BitConfig) -> TransformerMemoryStats: ...
 
@@ -1778,6 +1796,7 @@ class StepProfile:
     bwd_dw_ms: float
     norms_swiglu_ms: float
     optimizer_ms: float
+    def summary(self) -> str: ...
 
 class TransformerKernelStat:
     name: str

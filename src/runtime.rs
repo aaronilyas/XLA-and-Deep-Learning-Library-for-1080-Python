@@ -372,6 +372,15 @@ impl PyDeviceContext {
         }
     }
 
+    /// Return the default [`TargetArch`] enum for this GPU (`TargetArch.Sm61` or `TargetArch.Sm52`).
+    #[getter]
+    pub fn target_arch(&self) -> crate::codegen::PyTargetArch {
+        match self.inner.props().sm_version() {
+            (5, _) => crate::codegen::PyTargetArch::Sm52,
+            _ => crate::codegen::PyTargetArch::Sm61,
+        }
+    }
+
     pub fn __repr__(&self) -> String {
         let p = self.inner.props();
         format!(
@@ -485,6 +494,19 @@ impl PyVramArena {
             .alloc(nbytes, align)
             .map_err(map_runtime_err)?;
         PyDeviceBuffer::new(self.backing(), slice, shape, dt, Arc::clone(&self.ctx))
+    }
+
+    /// Friendly alias for `alloc_from_numpy`: allocate & upload a C-contiguous NumPy array in one call.
+    #[pyo3(signature = (array, stream=None, align=DEFAULT_ALIGN))]
+    #[allow(clippy::wrong_self_convention)]
+    pub fn from_numpy(
+        &self,
+        py: Python<'_>,
+        array: &Bound<'_, PyAny>,
+        stream: Option<&PyGpuStream>,
+        align: usize,
+    ) -> PyResult<PyDeviceBuffer> {
+        self.alloc_from_numpy(py, array, stream, align)
     }
 
     /// Bump-allocate a `DeviceBuffer` matching a C-contiguous NumPy array and copy its bytes to GPU (releases GIL).
@@ -928,6 +950,17 @@ impl PyPinnedBuffer {
         pinned_view_numpy(py, slf.as_any(), dtype, shape)
     }
 
+    /// Friendly alias for `view(...)`: zero-copy writable NumPy view over this page-locked memory.
+    #[pyo3(signature = (dtype=None, shape=None))]
+    pub fn as_numpy<'py>(
+        slf: Bound<'py, Self>,
+        py: Python<'py>,
+        dtype: Option<&Bound<'py, PyAny>>,
+        shape: Option<Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        pinned_view_numpy(py, slf.as_any(), dtype, shape)
+    }
+
     pub fn copy_from_bytes(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
         let borrowed = BorrowedBytes::from_obj(data)?;
         let mut g = self.storage.lock().map_err(map_lock_err)?;
@@ -1045,6 +1078,17 @@ impl PyPooledPinnedBuffer {
     /// Return a zero-copy writable NumPy view over this pooled page-locked buffer.
     #[pyo3(signature = (dtype=None, shape=None))]
     pub fn view<'py>(
+        slf: Bound<'py, Self>,
+        py: Python<'py>,
+        dtype: Option<&Bound<'py, PyAny>>,
+        shape: Option<Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        pinned_view_numpy(py, slf.as_any(), dtype, shape)
+    }
+
+    /// Friendly alias for `view(...)`: zero-copy writable NumPy view over this pooled page-locked buffer.
+    #[pyo3(signature = (dtype=None, shape=None))]
+    pub fn as_numpy<'py>(
         slf: Bound<'py, Self>,
         py: Python<'py>,
         dtype: Option<&Bound<'py, PyAny>>,
@@ -1208,6 +1252,20 @@ impl From<&JitStats> for PyJitStats {
 
 #[pymethods]
 impl PyJitStats {
+    pub fn summary(&self) -> String {
+        let regs = self
+            .registers
+            .map_or_else(|| "?".to_string(), |r| r.to_string());
+        let spills = self.spill_stores_bytes.unwrap_or(0) + self.spill_loads_bytes.unwrap_or(0);
+        let stack = self.stack_frame_bytes.unwrap_or(0);
+        let smem = self.smem_bytes.unwrap_or(0);
+        format!("regs={regs}, spills={spills} B, stack={stack} B, smem={smem} B")
+    }
+
+    pub fn __str__(&self) -> String {
+        self.summary()
+    }
+
     pub fn __repr__(&self) -> String {
         format!(
             "JitStats(regs={:?}, stack={:?}, spill_st={:?}, spill_ld={:?}, smem={:?})",

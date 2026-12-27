@@ -90,9 +90,12 @@ impl PyTargetArch {
     }
 }
 
-pub fn extract_target_arch(obj: Option<&Bound<'_, PyAny>>, ctx: &DeviceContext) -> PyResult<TargetArch> {
+pub fn extract_target_arch_default(
+    obj: Option<&Bound<'_, PyAny>>,
+    default_arch: TargetArch,
+) -> PyResult<TargetArch> {
     let Some(o) = obj else {
-        return Ok(TargetArch::from_device_props(ctx.props()));
+        return Ok(default_arch);
     };
     if let Ok(a) = o.extract::<PyTargetArch>() {
         return Ok(a.to_rust());
@@ -105,6 +108,10 @@ pub fn extract_target_arch(obj: Option<&Bound<'_, PyAny>>, ctx: &DeviceContext) 
         };
     }
     Err(PyTypeError::new_err("expected TargetArch or 'sm_61'/'sm_52'"))
+}
+
+pub fn extract_target_arch(obj: Option<&Bound<'_, PyAny>>, ctx: &DeviceContext) -> PyResult<TargetArch> {
+    extract_target_arch_default(obj, TargetArch::from_device_props(ctx.props()))
 }
 
 #[pyclass(name = "EpilogueKind", frozen, eq, hash, from_py_object)]
@@ -644,28 +651,7 @@ impl PyTrainingPlanConfig {
         remat_cheap_threshold_bytes_per_flop: Option<f64>,
         align: usize,
     ) -> PyResult<Self> {
-        let target = match arch {
-            Some(o) => {
-                if let Ok(a) = o.extract::<PyTargetArch>() {
-                    a.to_rust()
-                } else if let Ok(s) = o.extract::<String>() {
-                    match s.trim().to_ascii_lowercase().as_str() {
-                        "sm_61" | "sm61" | "pascal" => TargetArch::Sm61,
-                        "sm_52" | "sm52" | "maxwell" => TargetArch::Sm52,
-                        other => {
-                            return Err(PyValueError::new_err(format!(
-                                "unsupported TargetArch: {other:?}"
-                            )))
-                        }
-                    }
-                } else {
-                    return Err(PyTypeError::new_err(
-                        "expected TargetArch or 'sm_61'/'sm_52'",
-                    ));
-                }
-            }
-            None => TargetArch::Sm61,
-        };
+        let target = extract_target_arch_default(arch, TargetArch::Sm61)?;
         let cfg = TrainingPlanConfig::new(autograd.inner, vram_budget_bytes, target)
             .with_num_slots(num_activation_slots)
             .with_extra_optimizer_bytes(extra_optimizer_bytes)
