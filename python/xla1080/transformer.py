@@ -9,14 +9,19 @@ import numpy as np
 
 from xla1080._core import (
     AdamWParams,
+    ApplyGradsResult,
     CheckpointHeader,
     CheckpointMode,
     DeviceContext,
+    EvalLogprobsResult,
+    GenerateBatchResult,
+    GenerateConfig,
     GgufExportDType,
     GgufExportOptions,
     GgufFileInfo,
     GgufTokenizerMeta,
     GpuStream,
+    IGNORE_TARGET_ID,
     LoadCheckpointOptions,
     LoadedCheckpoint,
     OptimizerKind,
@@ -32,8 +37,10 @@ from xla1080._core import (
     TransformerKernelStat,
     TransformerMemoryStats,
     TransformerVramStats,
+    WeightedStepResult,
     XlaRuntimeError,
     host_mem_available_bytes,
+    kv_cache_bytes,
     plan_transformer_memory,
 )
 from xla1080._parsing import (
@@ -132,6 +139,23 @@ LLAMA_PRESETS: Dict[str, Dict[str, Any]] = {
         "q4_embeddings": True,
         "tie_embeddings": True,
         "default_optimizer": OptimizerKind.Adafactor,
+    },
+    "smollm3-3b": {
+        "vocab_size": 128_256,
+        "n_layers": 36,
+        "d_model": 2048,
+        "n_heads": 16,
+        "n_kv_heads": 4,
+        "head_dim": 128,
+        "d_ffn": 11008,
+        "q4_group_size": 128,
+        "q4_embeddings": True,
+        "tie_embeddings": True,
+        "rope_theta": 5_000_000.0,
+        "rms_eps": 1e-6,
+        "no_rope_layer_interval": 4,
+        "lm_head_vocab_tile": 32_768,
+        "default_optimizer": OptimizerKind.AdamW4Bit,
     },
 }
 
@@ -257,12 +281,14 @@ def llama_config(
     q4_group_size: Optional[int] = None,
     max_host_ram: Optional[SizeLike] = None,
     lm_head_chunk_tokens: Optional[int] = None,
+    lm_head_vocab_tile: Optional[int] = None,
+    no_rope_layer_interval: Optional[int] = None,
     num_slots: int = 1,
     arch: Optional[ArchLike] = None,
     ctx: Optional[DeviceContext] = None,
     vocab_size: Optional[int] = None,
 ) -> Transformer4BitConfig:
-    """Build a verified Llama-style `Transformer4BitConfig` from a preset (`'100m'`, `'1b'`, `'2.5b'`, `'4b'`, `'7b'`, `'10b'`)."""
+    """Build a verified Llama/SmolLM3-style `Transformer4BitConfig` from a preset (`'100m'`, `'1b'`, `'2.5b'`, `'smollm3-3b'`, `'4b'`, `'7b'`, `'10b'`)."""
     key = size.strip().lower()
     if key == "134m":
         key = "100m"
@@ -280,9 +306,17 @@ def llama_config(
         resolved_q4_emb = True
     resolved_group = p["q4_group_size"] if q4_group_size is None else q4_group_size
     resolved_chunk = (
-        min(batch_size * seq_len, 2048 if key == "100m" else 512)
+        min(batch_size * seq_len, 2048 if key == "100m" else (256 if key == "smollm3-3b" else 512))
         if lm_head_chunk_tokens is None
         else lm_head_chunk_tokens
+    )
+    resolved_tile = (
+        p.get("lm_head_vocab_tile", 0) if lm_head_vocab_tile is None else lm_head_vocab_tile
+    )
+    resolved_nope = (
+        p.get("no_rope_layer_interval")
+        if no_rope_layer_interval is None
+        else no_rope_layer_interval
     )
     resolved_max_ram = parse_max_host_ram(max_host_ram)
 
@@ -297,6 +331,8 @@ def llama_config(
         q4_group_size=resolved_group,
         batch_size=batch_size,
         seq_len=seq_len,
+        rope_theta=p.get("rope_theta", 10000.0),
+        rms_eps=p.get("rms_eps", 1e-5),
         checkpoint_layers=(resolved_remat is None),
         remat_policy=resolved_remat,
         streaming_optimizer=streaming_optimizer,
@@ -309,6 +345,8 @@ def llama_config(
         q4_embeddings=resolved_q4_emb,
         tie_embeddings=resolved_tie_emb,
         max_host_ram_bytes=resolved_max_ram,
+        no_rope_layer_interval=resolved_nope,
+        lm_head_vocab_tile=resolved_tile,
     )
 
 
@@ -494,6 +532,71 @@ class TransformerTrainer:
 
     def eval_loss(self, tokens: np.ndarray, targets: np.ndarray) -> float:
         return self.engine.eval_loss(tokens, targets)
+
+    def eval_loss_masked(self, tokens: np.ndarray, targets: np.ndarray) -> float:
+        return self.engine.eval_loss_masked(tokens, targets)
+
+    def eval_token_logprobs(self, tokens: np.ndarray, targets: np.ndarray) -> EvalLogprobsResult:
+        return self.engine.eval_token_logprobs(tokens, targets)
+
+    def init_host_grad_accum(self, max_host_bytes: Optional[SizeLike] = None) -> int:
+        cap = parse_max_host_ram(max_host_bytes)
+        return self.engine.init_host_grad_accum(cap)
+
+    def drop_host_grad_accum(self) -> None:
+        self.engine.drop_host_grad_accum()
+
+    def accumulate_microbatch(
+        self,
+        tokens: np.ndarray,
+        targets: np.ndarray,
+        token_weights: Optional[np.ndarray] = None,
+    ) -> WeightedStepResult:
+        return self.engine.accumulate_microbatch(tokens, targets, token_weights)
+
+    def apply_accumulated_grads(
+        self,
+        *,
+        lr: float = 1e-4,
+        beta1: float = 0.9,
+        beta2: float = 0.999,
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        grad_scale: float = 1.0,
+        max_grad_norm: Optional[float] = 1.0,
+        opt: Optional[AdamWParams] = None,
+    ) -> ApplyGradsResult:
+        self.step += 1
+        if opt is None:
+            opt = AdamWParams(
+                lr=lr,
+                beta1=beta1,
+                beta2=beta2,
+                eps=eps,
+                weight_decay=weight_decay,
+                step=self.step,
+                grad_scale=1.0,
+                rng_seed=(self.step * 0x9E3779B9) & 0xFFFFFFFF,
+            )
+        return self.engine.apply_accumulated_grads(opt, grad_scale=grad_scale, max_grad_norm=max_grad_norm)
+
+    def generate_batch(
+        self,
+        prompts: Sequence[Sequence[int]],
+        config: Optional[GenerateConfig] = None,
+        **kwargs: Any,
+    ) -> GenerateBatchResult:
+        return self.engine.generate_batch([list(p) for p in prompts], config=config, **kwargs)
+
+    def import_safetensors_dir(
+        self,
+        directory: PathLike,
+        permute_rope_from_hf: bool = True,
+        stream: Optional[GpuStream] = None,
+    ) -> int:
+        return self.engine.import_safetensors_dir(
+            directory, permute_rope_from_hf=permute_rope_from_hf, stream=stream
+        )
 
     def fit(
         self,

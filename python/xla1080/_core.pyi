@@ -1502,6 +1502,7 @@ class CheckpointArchConfig:
     q4_embeddings: bool
     tie_embeddings: bool
     optimizer_kind: OptimizerKind
+    no_rope_layer_interval: Optional[int]
 
 class TrainingCheckpointMeta:
     step: int
@@ -1592,6 +1593,17 @@ class GgufTokenizerMeta:
     @staticmethod
     def synthetic_for_vocab(vocab_size: int) -> GgufTokenizerMeta: ...
     @staticmethod
+    def from_bpe(
+        tokens: Sequence[str],
+        merges: Sequence[str],
+        token_types: Optional[Sequence[int]] = None,
+        bos_token_id: Optional[int] = None,
+        eos_token_id: Optional[int] = None,
+        pad_token_id: Optional[int] = None,
+        pre: Optional[str] = None,
+        chat_template: Optional[str] = None,
+    ) -> GgufTokenizerMeta: ...
+    @staticmethod
     def from_gguf(path: PathLike) -> GgufTokenizerMeta: ...
     @staticmethod
     def from_file_info(info: GgufFileInfo) -> GgufTokenizerMeta: ...
@@ -1636,6 +1648,7 @@ def dequantize_gguf_q4_0_to_f32(bytes: Any, numel: int) -> np.ndarray[Any, np.dt
 class SafetensorsDType:
     F32: SafetensorsDType
     F16: SafetensorsDType
+    BF16: SafetensorsDType
     @property
     def name(self) -> str: ...
 
@@ -1685,6 +1698,12 @@ class RematPolicy:
     def saves_layer_work(self, layer_idx: int) -> bool: ...
     def saves_cheap_acts(self) -> bool: ...
 
+IGNORE_TARGET_ID: int
+
+def kv_cache_bytes(
+    n_layers: int, batch: int, max_seq: int, n_kv_heads: int, head_dim: int
+) -> int: ...
+
 class Transformer4BitConfig:
     vocab_size: int
     n_layers: int
@@ -1704,6 +1723,10 @@ class Transformer4BitConfig:
     q4_embeddings: bool
     tie_embeddings: bool
     max_host_ram_bytes: Optional[int]
+    no_rope_layer_interval: Optional[int]
+    lm_head_vocab_tile: int
+    rope_theta: float
+    rms_eps: float
     def __init__(
         self,
         vocab_size: int,
@@ -1730,6 +1753,8 @@ class Transformer4BitConfig:
         q4_embeddings: bool = False,
         tie_embeddings: bool = False,
         max_host_ram_bytes: Optional[int] = None,
+        no_rope_layer_interval: Optional[int] = None,
+        lm_head_vocab_tile: int = 0,
     ) -> None: ...
     @staticmethod
     def preset_100m(
@@ -1745,6 +1770,12 @@ class Transformer4BitConfig:
         policy: RematPolicy,
         arch: Optional[Union[TargetArch, str]] = None,
     ) -> Transformer4BitConfig: ...
+    @staticmethod
+    def preset_smollm3_3b(
+        batch_size: int,
+        seq_len: int,
+        arch: Optional[Union[TargetArch, str]] = None,
+    ) -> Transformer4BitConfig: ...
     def with_streaming_optimizer(self, enabled: bool) -> Transformer4BitConfig: ...
     def with_f16_gate_up(self, enabled: bool) -> Transformer4BitConfig: ...
     def with_f16_residual(self, enabled: bool) -> Transformer4BitConfig: ...
@@ -1755,6 +1786,10 @@ class Transformer4BitConfig:
     def with_q4_embeddings(self, enabled: bool) -> Transformer4BitConfig: ...
     def with_tie_embeddings(self, enabled: bool) -> Transformer4BitConfig: ...
     def with_max_host_ram_bytes(self, max_bytes: Optional[int]) -> Transformer4BitConfig: ...
+    def with_no_rope_layer_interval(self, interval: Optional[int]) -> Transformer4BitConfig: ...
+    def with_lm_head_vocab_tile(self, tile_rows: int) -> Transformer4BitConfig: ...
+    def is_nope_layer(self, layer_idx: int) -> bool: ...
+    def effective_lm_head_vocab_tile(self) -> Optional[int]: ...
     def validate(self) -> None: ...
     def d_kv(self) -> int: ...
     def d_qkv(self) -> int: ...
@@ -1804,6 +1839,54 @@ class TransformerKernelStat:
     occupancy: Optional[OccupancyInfo]
     threads_per_block: int
     smem_bytes: int
+
+class WeightedStepResult:
+    loss: float
+    logprobs: np.ndarray[Any, np.dtype[np.float32]]
+    entropies: np.ndarray[Any, np.dtype[np.float32]]
+    valid_tokens: int
+
+class EvalLogprobsResult:
+    mean_loss: float
+    logprobs: np.ndarray[Any, np.dtype[np.float32]]
+    entropies: np.ndarray[Any, np.dtype[np.float32]]
+    valid_tokens: int
+
+class ApplyGradsResult:
+    raw_grad_norm: float
+    scaled_grad_norm: float
+    effective_scale: float
+    clipped: bool
+    microbatches: int
+
+class GenerateConfig:
+    max_new_tokens: int
+    temperature: float
+    top_k: int
+    top_p: float
+    repetition_penalty: float
+    stop_token_ids: List[int]
+    seed: int
+    max_kv_len: int
+    def __init__(
+        self,
+        max_new_tokens: int = 256,
+        temperature: float = 0.8,
+        top_k: int = 50,
+        top_p: float = 0.95,
+        repetition_penalty: float = 1.0,
+        stop_token_ids: Optional[Sequence[int]] = None,
+        seed: int = 42,
+        max_kv_len: int = 0,
+    ) -> None: ...
+
+class GenerateBatchResult:
+    sequences: List[List[int]]
+    token_logprobs: List[List[float]]
+    stopped_by_eos: List[bool]
+    kv_cache_bytes: int
+    def __len__(self) -> int: ...
+    def __getitem__(self, idx: int) -> List[int]: ...
 
 class Transformer4BitEngine:
     config: Transformer4BitConfig
@@ -1886,6 +1969,44 @@ class Transformer4BitEngine:
     def import_safetensors(
         self, path: PathLike, permute_rope_from_hf: bool = True, stream: Optional[GpuStream] = None
     ) -> SafetensorsHeader: ...
+    def import_safetensors_dir(
+        self, dir: PathLike, permute_rope_from_hf: bool = True, stream: Optional[GpuStream] = None
+    ) -> int: ...
+    def init_host_grad_accum(self, max_host_bytes: Optional[int] = None) -> int: ...
+    def drop_host_grad_accum(self) -> None: ...
+    def has_host_grad_accum(self) -> bool: ...
+    def host_grad_accum_bytes(self) -> int: ...
+    def accumulated_microbatches(self) -> int: ...
+    def zero_accumulated_grads(self) -> None: ...
+    def eval_token_logprobs(self, tokens: Any, targets: Any) -> EvalLogprobsResult: ...
+    def eval_loss_masked(self, tokens: Any, targets: Any) -> float: ...
+    def train_step_weighted(
+        self, tokens: Any, targets: Any, token_weights: Any, opt: AdamWParams
+    ) -> WeightedStepResult: ...
+    def accumulate_microbatch(
+        self, tokens: Any, targets: Any, token_weights: Optional[Any] = None
+    ) -> WeightedStepResult: ...
+    def apply_accumulated_grads(
+        self,
+        opt: AdamWParams,
+        grad_scale: float = 1.0,
+        max_grad_norm: Optional[float] = None,
+    ) -> ApplyGradsResult: ...
+    def generate_batch(
+        self,
+        prompts: Sequence[Sequence[int]],
+        config: Optional[GenerateConfig] = None,
+        *,
+        max_new_tokens: int = 256,
+        temperature: float = 0.8,
+        top_k: int = 50,
+        top_p: float = 0.95,
+        repetition_penalty: float = 1.0,
+        stop_token_ids: Optional[Sequence[int]] = None,
+        eos_token_ids: Optional[Sequence[int]] = None,
+        seed: int = 42,
+        max_kv_len: int = 0,
+    ) -> GenerateBatchResult: ...
 
 def quantize_q4_host(values: Any, group_size: int) -> bytes: ...
 def dequantize_q4_host(

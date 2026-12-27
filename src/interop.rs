@@ -198,6 +198,8 @@ pub struct PyCheckpointArchConfig {
     pub tie_embeddings: bool,
     #[pyo3(get)]
     pub optimizer_kind: PyOptimizerKind,
+    #[pyo3(get)]
+    pub no_rope_layer_interval: Option<usize>,
 }
 
 impl From<&CheckpointArchConfig> for PyCheckpointArchConfig {
@@ -216,6 +218,7 @@ impl From<&CheckpointArchConfig> for PyCheckpointArchConfig {
             q4_embeddings: a.q4_embeddings,
             tie_embeddings: a.tie_embeddings,
             optimizer_kind: PyOptimizerKind::from_rust(a.optimizer_kind),
+            no_rope_layer_interval: a.no_rope_layer_interval,
         }
     }
 }
@@ -570,6 +573,42 @@ impl PyGgufTokenizerMeta {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (
+        tokens,
+        merges,
+        token_types=None,
+        bos_token_id=None,
+        eos_token_id=None,
+        pad_token_id=None,
+        pre=None,
+        chat_template=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_bpe(
+        tokens: Vec<String>,
+        merges: Vec<String>,
+        token_types: Option<Vec<i32>>,
+        bos_token_id: Option<u32>,
+        eos_token_id: Option<u32>,
+        pad_token_id: Option<u32>,
+        pre: Option<String>,
+        chat_template: Option<String>,
+    ) -> Self {
+        Self {
+            inner: GgufTokenizerMeta::from_bpe(
+                tokens,
+                merges,
+                token_types,
+                bos_token_id,
+                eos_token_id,
+                pad_token_id,
+                pre,
+                chat_template,
+            ),
+        }
+    }
+
+    #[staticmethod]
     pub fn from_gguf(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<Self> {
         let p = extract_pathbuf(path)?;
         let inner = py.detach(move || GgufTokenizerMeta::from_gguf(&p).map_err(map_codegen_err))?;
@@ -809,6 +848,7 @@ pub fn py_dequantize_gguf_q4_0_to_f32<'py>(
 pub enum PySafetensorsDType {
     F32 = 0,
     F16 = 1,
+    BF16 = 2,
 }
 
 impl PySafetensorsDType {
@@ -816,6 +856,7 @@ impl PySafetensorsDType {
         match self {
             PySafetensorsDType::F32 => SafetensorsDType::F32,
             PySafetensorsDType::F16 => SafetensorsDType::F16,
+            PySafetensorsDType::BF16 => SafetensorsDType::BF16,
         }
     }
 }
@@ -827,6 +868,7 @@ impl PySafetensorsDType {
         match self {
             PySafetensorsDType::F32 => "F32",
             PySafetensorsDType::F16 => "F16",
+            PySafetensorsDType::BF16 => "BF16",
         }
     }
 }

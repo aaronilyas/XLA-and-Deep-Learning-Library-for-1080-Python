@@ -126,6 +126,11 @@ const _: fn() = || {
     assert_send_sync::<transformer::PyTransformerMemoryStats>();
     assert_send_sync::<transformer::PyStepProfile>();
     assert_send_sync::<transformer::PyTransformerKernelStat>();
+    assert_send_sync::<transformer::PyWeightedStepResult>();
+    assert_send_sync::<transformer::PyEvalLogprobsResult>();
+    assert_send_sync::<transformer::PyApplyGradsResult>();
+    assert_send_sync::<transformer::PyGenerateConfig>();
+    assert_send_sync::<transformer::PyGenerateBatchResult>();
     assert_send_sync::<transformer::PyTransformer4BitEngine>();
 };
 

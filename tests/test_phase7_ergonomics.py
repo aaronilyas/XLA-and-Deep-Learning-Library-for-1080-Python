@@ -70,6 +70,7 @@ def test_llama_presets_and_memory_plan_cpu() -> None:
         "4b": (3.8e9, 4.3e9),
         "7b": (5.5e9, 7.2e9),
         "10b": (9.5e9, 10.6e9),
+        "smollm3-3b": (2.9e9, 3.2e9),
     }
     assert set(LLAMA_PRESETS) == set(expected_ranges)
 

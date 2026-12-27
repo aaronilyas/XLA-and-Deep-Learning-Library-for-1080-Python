@@ -5,9 +5,11 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use xla_codegen::{
-    dequantize_q4_host, plan_transformer_memory, quantize_q4_host, validate_q4_bytes,
+    dequantize_q4_host, kv_cache_bytes, plan_transformer_memory, quantize_q4_host,
+    validate_q4_bytes, ApplyGradsResult, EvalLogprobsResult, GenerateBatchResult, GenerateConfig,
     OptimizerKind, RematPolicy, StepProfile, TargetArch, Transformer4BitConfig,
     Transformer4BitEngine, TransformerKernelStat, TransformerMemoryStats, TransformerVramStats,
+    WeightedStepResult, IGNORE_TARGET_ID,
 };
 use xla_ir::DType;
 use xla_runtime::{DeviceContext, StreamKind};
@@ -122,7 +124,9 @@ impl PyTransformer4BitConfig {
         optimizer_kind=PyOptimizerKind::AdamWFp32,
         q4_embeddings=false,
         tie_embeddings=false,
-        max_host_ram_bytes=None
+        max_host_ram_bytes=None,
+        no_rope_layer_interval=None,
+        lm_head_vocab_tile=0
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -150,6 +154,8 @@ impl PyTransformer4BitConfig {
         q4_embeddings: bool,
         tie_embeddings: bool,
         max_host_ram_bytes: Option<usize>,
+        no_rope_layer_interval: Option<usize>,
+        lm_head_vocab_tile: usize,
     ) -> PyResult<Self> {
         let target_arch = extract_target_arch_default(arch, xla_codegen::TargetArch::Sm61)?;
         let cfg = Transformer4BitConfig {
@@ -165,6 +171,7 @@ impl PyTransformer4BitConfig {
             seq_len,
             rope_theta,
             rms_eps,
+            no_rope_layer_interval,
             checkpoint_layers,
             remat_policy: remat_policy.map(|p| p.inner),
             streaming_optimizer,
@@ -175,6 +182,7 @@ impl PyTransformer4BitConfig {
             tie_embeddings,
             max_host_ram_bytes,
             lm_head_chunk_tokens,
+            lm_head_vocab_tile,
             num_slots,
             arch: target_arch,
         };
@@ -217,6 +225,19 @@ impl PyTransformer4BitConfig {
                 policy.inner,
                 target_arch,
             ),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (batch_size, seq_len, arch=None))]
+    pub fn preset_smollm3_3b(
+        batch_size: usize,
+        seq_len: usize,
+        arch: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let target_arch = extract_target_arch_default(arch, xla_codegen::TargetArch::Sm61)?;
+        Ok(Self {
+            inner: Transformer4BitConfig::preset_smollm3_3b(batch_size, seq_len, target_arch),
         })
     }
 
@@ -278,6 +299,26 @@ impl PyTransformer4BitConfig {
         Self {
             inner: self.inner.with_max_host_ram_bytes(max_bytes),
         }
+    }
+
+    pub fn with_no_rope_layer_interval(&self, interval: Option<usize>) -> Self {
+        Self {
+            inner: self.inner.with_no_rope_layer_interval(interval),
+        }
+    }
+
+    pub fn with_lm_head_vocab_tile(&self, tile_rows: usize) -> Self {
+        Self {
+            inner: self.inner.with_lm_head_vocab_tile(tile_rows),
+        }
+    }
+
+    pub fn is_nope_layer(&self, layer_idx: usize) -> bool {
+        self.inner.is_nope_layer(layer_idx)
+    }
+
+    pub fn effective_lm_head_vocab_tile(&self) -> Option<usize> {
+        self.inner.effective_lm_head_vocab_tile()
     }
 
     pub fn validate(&self) -> PyResult<()> {
@@ -371,6 +412,22 @@ impl PyTransformer4BitConfig {
     #[getter]
     pub fn max_host_ram_bytes(&self) -> Option<usize> {
         self.inner.max_host_ram_bytes
+    }
+    #[getter]
+    pub fn no_rope_layer_interval(&self) -> Option<usize> {
+        self.inner.no_rope_layer_interval
+    }
+    #[getter]
+    pub fn lm_head_vocab_tile(&self) -> usize {
+        self.inner.lm_head_vocab_tile
+    }
+    #[getter]
+    pub fn rope_theta(&self) -> f32 {
+        self.inner.rope_theta
+    }
+    #[getter]
+    pub fn rms_eps(&self) -> f32 {
+        self.inner.rms_eps
     }
 }
 
@@ -619,6 +676,280 @@ impl From<&TransformerKernelStat> for PyTransformerKernelStat {
             smem_bytes: s.smem_bytes,
         }
     }
+}
+
+#[pyclass(name = "WeightedStepResult", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyWeightedStepResult {
+    #[pyo3(get)]
+    pub loss: f32,
+    logprobs_vec: Vec<f32>,
+    entropies_vec: Vec<f32>,
+    #[pyo3(get)]
+    pub valid_tokens: usize,
+}
+
+impl From<WeightedStepResult> for PyWeightedStepResult {
+    fn from(r: WeightedStepResult) -> Self {
+        Self {
+            loss: r.loss,
+            logprobs_vec: r.logprobs,
+            entropies_vec: r.entropies,
+            valid_tokens: r.valid_tokens,
+        }
+    }
+}
+
+#[pymethods]
+impl PyWeightedStepResult {
+    #[getter]
+    pub fn logprobs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        vec_f32_to_numpy(py, self.logprobs_vec.clone(), &[self.logprobs_vec.len()])
+    }
+
+    #[getter]
+    pub fn entropies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        vec_f32_to_numpy(py, self.entropies_vec.clone(), &[self.entropies_vec.len()])
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!(
+            "WeightedStepResult(loss={:.6}, valid_tokens={})",
+            self.loss, self.valid_tokens
+        )
+    }
+}
+
+#[pyclass(name = "EvalLogprobsResult", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyEvalLogprobsResult {
+    #[pyo3(get)]
+    pub mean_loss: f32,
+    logprobs_vec: Vec<f32>,
+    entropies_vec: Vec<f32>,
+    #[pyo3(get)]
+    pub valid_tokens: usize,
+}
+
+impl From<EvalLogprobsResult> for PyEvalLogprobsResult {
+    fn from(r: EvalLogprobsResult) -> Self {
+        Self {
+            mean_loss: r.mean_loss,
+            logprobs_vec: r.logprobs,
+            entropies_vec: r.entropies,
+            valid_tokens: r.valid_tokens,
+        }
+    }
+}
+
+#[pymethods]
+impl PyEvalLogprobsResult {
+    #[getter]
+    pub fn logprobs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        vec_f32_to_numpy(py, self.logprobs_vec.clone(), &[self.logprobs_vec.len()])
+    }
+
+    #[getter]
+    pub fn entropies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        vec_f32_to_numpy(py, self.entropies_vec.clone(), &[self.entropies_vec.len()])
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!(
+            "EvalLogprobsResult(mean_loss={:.6}, valid_tokens={})",
+            self.mean_loss, self.valid_tokens
+        )
+    }
+}
+
+#[pyclass(name = "ApplyGradsResult", from_py_object)]
+#[derive(Debug, Clone, Copy)]
+pub struct PyApplyGradsResult {
+    #[pyo3(get)]
+    pub raw_grad_norm: f64,
+    #[pyo3(get)]
+    pub scaled_grad_norm: f64,
+    #[pyo3(get)]
+    pub effective_scale: f32,
+    #[pyo3(get)]
+    pub clipped: bool,
+    #[pyo3(get)]
+    pub microbatches: usize,
+}
+
+impl From<ApplyGradsResult> for PyApplyGradsResult {
+    fn from(r: ApplyGradsResult) -> Self {
+        Self {
+            raw_grad_norm: r.raw_grad_norm,
+            scaled_grad_norm: r.scaled_grad_norm,
+            effective_scale: r.effective_scale,
+            clipped: r.clipped,
+            microbatches: r.microbatches,
+        }
+    }
+}
+
+#[pymethods]
+impl PyApplyGradsResult {
+    pub fn __repr__(&self) -> String {
+        format!(
+            "ApplyGradsResult(raw_norm={:.4}, scaled_norm={:.4}, scale={:.4}, clipped={}, microbatches={})",
+            self.raw_grad_norm,
+            self.scaled_grad_norm,
+            self.effective_scale,
+            self.clipped,
+            self.microbatches
+        )
+    }
+}
+
+#[pyclass(name = "GenerateConfig", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyGenerateConfig {
+    pub inner: GenerateConfig,
+}
+
+#[pymethods]
+impl PyGenerateConfig {
+    #[new]
+    #[pyo3(signature = (
+        max_new_tokens=256,
+        temperature=0.8,
+        top_k=50,
+        top_p=0.95,
+        repetition_penalty=1.0,
+        stop_token_ids=None,
+        seed=42,
+        max_kv_len=0
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        repetition_penalty: f32,
+        stop_token_ids: Option<Vec<u32>>,
+        seed: u64,
+        max_kv_len: usize,
+    ) -> Self {
+        Self {
+            inner: GenerateConfig {
+                max_new_tokens,
+                temperature,
+                top_k,
+                top_p,
+                repetition_penalty,
+                stop_token_ids: stop_token_ids.unwrap_or_default(),
+                seed,
+                max_kv_len,
+            },
+        }
+    }
+
+    #[getter]
+    pub fn max_new_tokens(&self) -> usize {
+        self.inner.max_new_tokens
+    }
+    #[getter]
+    pub fn temperature(&self) -> f32 {
+        self.inner.temperature
+    }
+    #[getter]
+    pub fn top_k(&self) -> usize {
+        self.inner.top_k
+    }
+    #[getter]
+    pub fn top_p(&self) -> f32 {
+        self.inner.top_p
+    }
+    #[getter]
+    pub fn repetition_penalty(&self) -> f32 {
+        self.inner.repetition_penalty
+    }
+    #[getter]
+    pub fn stop_token_ids(&self) -> Vec<u32> {
+        self.inner.stop_token_ids.clone()
+    }
+    #[getter]
+    pub fn seed(&self) -> u64 {
+        self.inner.seed
+    }
+    #[getter]
+    pub fn max_kv_len(&self) -> usize {
+        self.inner.max_kv_len
+    }
+}
+
+#[pyclass(name = "GenerateBatchResult", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyGenerateBatchResult {
+    #[pyo3(get)]
+    pub sequences: Vec<Vec<u32>>,
+    #[pyo3(get)]
+    pub token_logprobs: Vec<Vec<f32>>,
+    #[pyo3(get)]
+    pub stopped_by_eos: Vec<bool>,
+    #[pyo3(get)]
+    pub kv_cache_bytes: usize,
+}
+
+impl From<GenerateBatchResult> for PyGenerateBatchResult {
+    fn from(r: GenerateBatchResult) -> Self {
+        Self {
+            sequences: r.sequences,
+            token_logprobs: r.token_logprobs,
+            stopped_by_eos: r.stopped_by_eos,
+            kv_cache_bytes: r.kv_cache_bytes,
+        }
+    }
+}
+
+#[pymethods]
+impl PyGenerateBatchResult {
+    pub fn __len__(&self) -> usize {
+        self.sequences.len()
+    }
+
+    pub fn __getitem__(&self, idx: isize) -> PyResult<Vec<u32>> {
+        let len = self.sequences.len() as isize;
+        let i = if idx < 0 { len + idx } else { idx };
+        if i < 0 || i >= len {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "GenerateBatchResult index {idx} out of range (len={len})"
+            )));
+        }
+        Ok(self.sequences[i as usize].clone())
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!(
+            "GenerateBatchResult(batch={}, kv_cache_mib={:.2})",
+            self.sequences.len(),
+            self.kv_cache_bytes as f64 / (1024.0 * 1024.0)
+        )
+    }
+}
+
+fn validate_weight_array(
+    obj: &Bound<'_, PyAny>,
+    cfg: &Transformer4BitConfig,
+) -> PyResult<BorrowedSlice<f32>> {
+    let s = BorrowedSlice::<f32>::from_obj(obj)?;
+    let sh = s.shape();
+    let expected_t = cfg.num_tokens();
+    let shape_ok = match sh {
+        [t] => *t == expected_t,
+        [b, n] => *b == cfg.batch_size && *n == cfg.seq_len,
+        _ => false,
+    };
+    if !shape_ok {
+        return Err(PyValueError::new_err(format!(
+            "token_weights array shape {sh:?} incompatible with (B={}, N={}) (expected ({expected_t},) or ({}, {}))",
+            cfg.batch_size, cfg.seq_len, cfg.batch_size, cfg.seq_len
+        )));
+    }
+    Ok(s)
 }
 
 // ============================================================================
@@ -1369,6 +1700,284 @@ impl PyTransformer4BitEngine {
         })?;
         Ok(PySafetensorsHeader::from(&hdr))
     }
+
+    #[pyo3(signature = (dir, permute_rope_from_hf=true, stream=None))]
+    pub fn import_safetensors_dir(
+        &self,
+        py: Python<'_>,
+        dir: &Bound<'_, PyAny>,
+        permute_rope_from_hf: bool,
+        stream: Option<&PyGpuStream>,
+    ) -> PyResult<usize> {
+        let p = extract_pathbuf(dir)?;
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        let sk = stream.map_or(StreamKind::Compute, |s| s.kind_raw());
+        py.detach(move || {
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.import_safetensors_dir(&p, permute_rope_from_hf, ctx.stream(sk))
+                .map_err(map_codegen_err)
+        })
+    }
+
+    #[pyo3(signature = (max_host_bytes=None))]
+    pub fn init_host_grad_accum(
+        &self,
+        py: Python<'_>,
+        max_host_bytes: Option<usize>,
+    ) -> PyResult<usize> {
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        py.detach(move || {
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.init_host_grad_accum(&ctx, max_host_bytes)
+                .map_err(map_codegen_err)
+        })
+    }
+
+    pub fn drop_host_grad_accum(&self) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(map_lock_err)?
+            .drop_host_grad_accum();
+        Ok(())
+    }
+
+    pub fn has_host_grad_accum(&self) -> PyResult<bool> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(map_lock_err)?
+            .has_host_grad_accum())
+    }
+
+    pub fn host_grad_accum_bytes(&self) -> PyResult<usize> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(map_lock_err)?
+            .host_grad_accum_bytes())
+    }
+
+    pub fn accumulated_microbatches(&self) -> PyResult<usize> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(map_lock_err)?
+            .accumulated_microbatches())
+    }
+
+    pub fn zero_accumulated_grads(&self) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(map_lock_err)?
+            .zero_accumulated_grads()
+            .map_err(map_codegen_err)
+    }
+
+    pub fn eval_token_logprobs(
+        &self,
+        py: Python<'_>,
+        tokens: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+    ) -> PyResult<PyEvalLogprobsResult> {
+        let tok = validate_token_array(tokens, &self.cfg)?;
+        let tgt = validate_token_array(targets, &self.cfg)?;
+        let tok_ptr = tok.send_ptr();
+        let tgt_ptr = tgt.send_ptr();
+        let tok_len = tok.len();
+        let tgt_len = tgt.len();
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        let res = py.detach(move || {
+            let tok_ptr = tok_ptr;
+            let tgt_ptr = tgt_ptr;
+            let tok_slice = unsafe { std::slice::from_raw_parts(tok_ptr.0, tok_len) };
+            let tgt_slice = unsafe { std::slice::from_raw_parts(tgt_ptr.0, tgt_len) };
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.eval_token_logprobs(&ctx, tok_slice, tgt_slice)
+                .map_err(map_codegen_err)
+        })?;
+        Ok(PyEvalLogprobsResult::from(res))
+    }
+
+    pub fn eval_loss_masked(
+        &self,
+        py: Python<'_>,
+        tokens: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+    ) -> PyResult<f32> {
+        let tok = validate_token_array(tokens, &self.cfg)?;
+        let tgt = validate_token_array(targets, &self.cfg)?;
+        let tok_ptr = tok.send_ptr();
+        let tgt_ptr = tgt.send_ptr();
+        let tok_len = tok.len();
+        let tgt_len = tgt.len();
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        py.detach(move || {
+            let tok_ptr = tok_ptr;
+            let tgt_ptr = tgt_ptr;
+            let tok_slice = unsafe { std::slice::from_raw_parts(tok_ptr.0, tok_len) };
+            let tgt_slice = unsafe { std::slice::from_raw_parts(tgt_ptr.0, tgt_len) };
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.eval_loss_masked(&ctx, tok_slice, tgt_slice)
+                .map_err(map_codegen_err)
+        })
+    }
+
+    pub fn train_step_weighted(
+        &self,
+        py: Python<'_>,
+        tokens: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        token_weights: &Bound<'_, PyAny>,
+        opt: PyAdamWParams,
+    ) -> PyResult<PyWeightedStepResult> {
+        let tok = validate_token_array(tokens, &self.cfg)?;
+        let tgt = validate_token_array(targets, &self.cfg)?;
+        let w = validate_weight_array(token_weights, &self.cfg)?;
+        let tok_ptr = tok.send_ptr();
+        let tgt_ptr = tgt.send_ptr();
+        let w_ptr = w.send_ptr();
+        let tok_len = tok.len();
+        let tgt_len = tgt.len();
+        let w_len = w.len();
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        let p = opt.inner;
+        let res = py.detach(move || {
+            let tok_ptr = tok_ptr;
+            let tgt_ptr = tgt_ptr;
+            let w_ptr = w_ptr;
+            let tok_slice = unsafe { std::slice::from_raw_parts(tok_ptr.0, tok_len) };
+            let tgt_slice = unsafe { std::slice::from_raw_parts(tgt_ptr.0, tgt_len) };
+            let w_slice = unsafe { std::slice::from_raw_parts(w_ptr.0, w_len) };
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.train_step_weighted(&ctx, tok_slice, tgt_slice, w_slice, p)
+                .map_err(map_codegen_err)
+        })?;
+        Ok(PyWeightedStepResult::from(res))
+    }
+
+    #[pyo3(signature = (tokens, targets, token_weights=None))]
+    pub fn accumulate_microbatch(
+        &self,
+        py: Python<'_>,
+        tokens: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        token_weights: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyWeightedStepResult> {
+        let tok = validate_token_array(tokens, &self.cfg)?;
+        let tgt = validate_token_array(targets, &self.cfg)?;
+        let w_opt = match token_weights {
+            Some(obj) => Some(validate_weight_array(obj, &self.cfg)?),
+            None => None,
+        };
+        let tok_ptr = tok.send_ptr();
+        let tgt_ptr = tgt.send_ptr();
+        let tok_len = tok.len();
+        let tgt_len = tgt.len();
+        let w_send = w_opt.as_ref().map(|b| (b.send_ptr(), b.len()));
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        let res = py.detach(move || {
+            let tok_ptr = tok_ptr;
+            let tgt_ptr = tgt_ptr;
+            let tok_slice = unsafe { std::slice::from_raw_parts(tok_ptr.0, tok_len) };
+            let tgt_slice = unsafe { std::slice::from_raw_parts(tgt_ptr.0, tgt_len) };
+            let w_slice = w_send
+                .map(|(wp, wl)| unsafe { std::slice::from_raw_parts(wp.0, wl) });
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.accumulate_microbatch(&ctx, tok_slice, tgt_slice, w_slice)
+                .map_err(map_codegen_err)
+        })?;
+        Ok(PyWeightedStepResult::from(res))
+    }
+
+    #[pyo3(signature = (opt, grad_scale=1.0, max_grad_norm=None))]
+    pub fn apply_accumulated_grads(
+        &self,
+        py: Python<'_>,
+        opt: PyAdamWParams,
+        grad_scale: f32,
+        max_grad_norm: Option<f32>,
+    ) -> PyResult<PyApplyGradsResult> {
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        let p = opt.inner;
+        let res = py.detach(move || {
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.apply_accumulated_grads(&ctx, p, grad_scale, max_grad_norm)
+                .map_err(map_codegen_err)
+        })?;
+        Ok(PyApplyGradsResult::from(res))
+    }
+
+    #[pyo3(signature = (
+        prompts,
+        config=None,
+        *,
+        max_new_tokens=256,
+        temperature=0.8,
+        top_k=50,
+        top_p=0.95,
+        repetition_penalty=1.0,
+        stop_token_ids=None,
+        eos_token_ids=None,
+        seed=42,
+        max_kv_len=0
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_batch(
+        &self,
+        py: Python<'_>,
+        prompts: Vec<Vec<u32>>,
+        config: Option<PyGenerateConfig>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        repetition_penalty: f32,
+        stop_token_ids: Option<Vec<u32>>,
+        eos_token_ids: Option<Vec<u32>>,
+        seed: u64,
+        max_kv_len: usize,
+    ) -> PyResult<PyGenerateBatchResult> {
+        let gen_cfg = match config {
+            Some(c) => c.inner,
+            None => GenerateConfig {
+                max_new_tokens,
+                temperature,
+                top_k,
+                top_p,
+                repetition_penalty,
+                stop_token_ids: stop_token_ids.or(eos_token_ids).unwrap_or_default(),
+                seed,
+                max_kv_len,
+            },
+        };
+        let inner = Arc::clone(&self.inner);
+        let ctx = Arc::clone(&self.ctx);
+        let res = py.detach(move || {
+            let refs: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
+            let mut g = inner.lock().map_err(map_lock_err)?;
+            g.generate_batch(&ctx, &refs, &gen_cfg)
+                .map_err(map_codegen_err)
+        })?;
+        Ok(PyGenerateBatchResult::from(res))
+    }
+}
+
+#[pyfunction(name = "kv_cache_bytes")]
+pub fn py_kv_cache_bytes(
+    n_layers: usize,
+    batch: usize,
+    max_seq: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+) -> usize {
+    kv_cache_bytes(n_layers, batch, max_seq, n_kv_heads, head_dim)
 }
 
 #[pyfunction(name = "quantize_q4_host")]
@@ -1411,14 +2020,21 @@ fn _unused() {
 }
 
 pub fn register_transformer(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("IGNORE_TARGET_ID", IGNORE_TARGET_ID)?;
     m.add_class::<PyRematPolicy>()?;
     m.add_class::<PyTransformer4BitConfig>()?;
     m.add_class::<PyTransformerVramStats>()?;
     m.add_class::<PyTransformerMemoryStats>()?;
     m.add_class::<PyStepProfile>()?;
     m.add_class::<PyTransformerKernelStat>()?;
+    m.add_class::<PyWeightedStepResult>()?;
+    m.add_class::<PyEvalLogprobsResult>()?;
+    m.add_class::<PyApplyGradsResult>()?;
+    m.add_class::<PyGenerateConfig>()?;
+    m.add_class::<PyGenerateBatchResult>()?;
     m.add_class::<PyTransformer4BitEngine>()?;
     m.add_function(wrap_pyfunction!(py_plan_transformer_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(py_kv_cache_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(py_quantize_q4_host, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequantize_q4_host, m)?)?;
     m.add_function(wrap_pyfunction!(py_validate_q4_bytes, m)?)?;
