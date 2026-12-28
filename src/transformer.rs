@@ -128,7 +128,8 @@ impl PyTransformer4BitConfig {
         no_rope_layer_interval=None,
         lm_head_vocab_tile=0,
         inference_only=false,
-        skip_weight_init=false
+        skip_weight_init=false,
+        qk_norm=false
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -160,6 +161,7 @@ impl PyTransformer4BitConfig {
         lm_head_vocab_tile: usize,
         inference_only: bool,
         skip_weight_init: bool,
+        qk_norm: bool,
     ) -> PyResult<Self> {
         let target_arch = extract_target_arch_default(arch, xla_codegen::TargetArch::Sm61)?;
         let cfg = Transformer4BitConfig {
@@ -191,6 +193,7 @@ impl PyTransformer4BitConfig {
             arch: target_arch,
             inference_only,
             skip_weight_init,
+            qk_norm,
         };
         cfg.validate().map_err(map_codegen_err)?;
         Ok(Self { inner: cfg })
@@ -331,6 +334,12 @@ impl PyTransformer4BitConfig {
         }
     }
 
+    pub fn with_qk_norm(&self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with_qk_norm(enabled),
+        }
+    }
+
     pub fn is_nope_layer(&self, layer_idx: usize) -> bool {
         self.inner.is_nope_layer(layer_idx)
     }
@@ -343,6 +352,9 @@ impl PyTransformer4BitConfig {
         self.inner.validate().map_err(map_codegen_err)
     }
 
+    pub fn d_q(&self) -> usize {
+        self.inner.d_q()
+    }
     pub fn d_kv(&self) -> usize {
         self.inner.d_kv()
     }
@@ -454,6 +466,10 @@ impl PyTransformer4BitConfig {
     #[getter]
     pub fn skip_weight_init(&self) -> bool {
         self.inner.skip_weight_init
+    }
+    #[getter]
+    pub fn qk_norm(&self) -> bool {
+        self.inner.qk_norm
     }
 }
 
